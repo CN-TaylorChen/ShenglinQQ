@@ -84,14 +84,40 @@ static void SL2DumpSig(NSString *className) {
     SLLog(@"P2 签名 %@：%@", className, SL2Clip([a componentsJoinedByString:@", "], 2000));
 }
 
-// 只挂「参数全是对象、返回对象或 void」的方法，避免结构体参数错位闪退
+// 按真实类型编码数「类型个数」：返回值 + self + 每个参数。
+// 之前用「数 @ 的个数」判断，block 类型 @? 会被漏算，导致真正要挂的方法全被跳过。
+static NSInteger SL2TypeCount(const char *t) {
+    if (!t) return -1;
+    NSInteger n = 0;
+    const char *p = t;
+    while (*p) {
+        while (*p && strchr("rnNoORV", *p)) p++;   // 限定符
+        if (!*p) break;
+        char c = *p++;
+        n++;
+        if (c == '@') {
+            if (*p == '?') { p++; }
+            else if (*p == '"') { p++; while (*p && *p != '"') p++; if (*p == '"') p++; }
+        } else if (c == '^') {
+            while (*p && strchr("rnNoORV", *p)) p++;
+            if (*p) p++;
+        } else if (c == '{' || c == '[' || c == '(') {
+            char close = (c == '{') ? '}' : (c == '[' ? ']' : ')');
+            while (*p && *p != close) p++;
+            if (*p) p++;
+        }
+        while (*p && (*p == '-' || (*p >= '0' && *p <= '9'))) p++;  // 偏移
+    }
+    return n;
+}
+
+// 只挂「没有任何结构体/数组参数」且类型个数严格对得上的方法，避免寄存器错位闪退
 static BOOL SL2Safe(Method m, NSUInteger argc) {
     const char *t = method_getTypeEncoding(m);
     if (!t) return NO;
-    if (strchr(t, '{') || strchr(t, '[') || strchr(t, '(')) return NO;
-    int at = 0;
-    for (const char *p = t; *p; p++) if (*p == '@') at++;
-    return at >= (int)argc + 2;
+    if (strchr(t, '{') || strchr(t, '[')) return NO;
+    NSInteger cnt = SL2TypeCount(t);
+    return cnt == (NSInteger)argc + 2;
 }
 
 static BOOL SL2Install(NSString *className, NSString *selName, IMP newImp, IMP *outOrig, NSUInteger argc) {
@@ -177,6 +203,38 @@ static id SL2HookCreatePttModel(id s, SEL sel, id a, id b) {
     return r;
 }
 
+
+typedef id (*SL2Fn4b)(id, SEL, id, id, id, id);
+static SL2Fn4b gOrigSendMsg = NULL;
+
+static id SL2HookSendMsg(id s, SEL sel, id msgId, id elements, id attrs, id blk) {
+    @autoreleasepool {
+        SLLog(@"P2 ===== 抓到 sendMsgWithMsgId =====");
+        SL2DumpObj(@"msgId", msgId);
+        SL2DumpObj(@"elements", elements);
+        SL2DumpObj(@"msgAttributeInfos", attrs);
+    }
+    if (!gOrigSendMsg) return nil;
+    return gOrigSendMsg(s, sel, msgId, elements, attrs, blk);
+}
+
+typedef id (*SL2Fn2)(id, SEL, id, id);
+static SL2Fn2 gOrigCollectPttModel = NULL;
+
+static id SL2HookCollectCreate(id s, SEL sel, id a, id author) {
+    id r = nil;
+    @autoreleasepool {
+        SLLog(@"P2 ===== NTAIOMenuCollectPttModel createPttAudioInfoModel 入参 =====");
+        SL2DumpObj(@"param1", a);
+        SL2DumpObj(@"author", author);
+        if (gOrigCollectPttModel) {
+            r = gOrigCollectPttModel(s, sel, a, author);
+            SL2DumpObj(@"result", r);
+        }
+    }
+    return r;
+}
+
 void SLProbe2Install(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         SLLog(@"P2 ==== 第二段探针开始 ====");
@@ -208,6 +266,16 @@ void SLProbe2Install(void) {
                    imp_implementationWithBlock(^(id s, id g, id vt, id tb, id txt, id attrs, id blk) {
                        return SL2HookSendAiVoice(s, NSSelectorFromString(@"sendAiVoiceMsgWithGroupCode:voiceType:voiceTimbreID:text:msgAttributeInfos:sendMsgResultBlock:"), g, vt, tb, txt, attrs, blk);
                    }), (IMP *)&gOrigSendAiVoice, 6);
+
+        SL2Install(handler, @"sendMsgWithMsgId:elements:msgAttributeInfos:sendMsgResultBlock:",
+                   imp_implementationWithBlock(^(id s, id msgId, id elems, id attrs, id blk) {
+                       return SL2HookSendMsg(s, NSSelectorFromString(@"sendMsgWithMsgId:elements:msgAttributeInfos:sendMsgResultBlock:"), msgId, elems, attrs, blk);
+                   }), (IMP *)&gOrigSendMsg, 4);
+
+        SL2Install(@"NTAIOMenuCollectPttModel", @"createPttAudioInfoModel:author:",
+                   imp_implementationWithBlock(^(id s, id a, id author) {
+                       return SL2HookCollectCreate(s, NSSelectorFromString(@"createPttAudioInfoModel:author:"), a, author);
+                   }), (IMP *)&gOrigCollectPttModel, 2);
 
         SLLog(@"P2 ==== 第二段探针装完，等你在 QQ 里手动发一条语音 ====");
     });
