@@ -1,5 +1,32 @@
 #import "SLLog.h"
 
+// 内存环形缓冲：文件写不进去（沙盒/权限）时，日志页仍要看得到内容
+#define SL_MEM_MAX 4000
+static NSMutableArray<NSString *> *gSLMem = nil;
+static dispatch_once_t gSLMemOnce;
+
+static NSMutableArray *SLMem(void) {
+    dispatch_once(&gSLMemOnce, ^{ gSLMem = [NSMutableArray array]; });
+    return gSLMem;
+}
+
+void SLLogMemAdd(NSString *line) {
+    if (!line.length) return;
+    @synchronized (SLMem()) {
+        [gSLMem addObject:line];
+        if (gSLMem.count > SL_MEM_MAX) [gSLMem removeObjectsInRange:NSMakeRange(0, gSLMem.count - SL_MEM_MAX)];
+    }
+}
+
+void SLLogClearMem(void) {
+    @synchronized (SLMem()) { [gSLMem removeAllObjects]; }
+}
+
+NSString *SLLogMemText(void) {
+    @synchronized (SLMem()) { return [gSLMem componentsJoinedByString:@"\n"]; }
+}
+
+
 #define SL_LOG_MAX_BYTES  (1024 * 1024)
 #define SL_LOG_KEEP_BYTES (512 * 1024)
 
@@ -97,7 +124,9 @@ void SLLogWrite(NSString *line) {
         });
         dispatch_resume(t);
     });
-    NSData *d = [[NSString stringWithFormat:@"%@ %@\n", SLTimestamp(), line] dataUsingEncoding:NSUTF8StringEncoding];
+    NSString *full = [NSString stringWithFormat:@"%@ %@", SLTimestamp(), line];
+    SLLogMemAdd(full);
+    NSData *d = [[full stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
     if (!d) return;
     @synchronized (buf) { [buf appendData:d]; }
 }

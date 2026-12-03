@@ -2,6 +2,9 @@
 #import <Foundation/Foundation.h>
 
 void SLLogWrite(NSString *line);
+void SLLogMemAdd(NSString *line);
+NSString *SLLogMemText(void);
+void SLLogClearMem(void);
 
 #define SLLog(fmt, ...) do { \
     NSString *__sl_m = [NSString stringWithFormat:(fmt), ##__VA_ARGS__]; \
