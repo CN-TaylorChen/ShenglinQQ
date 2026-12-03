@@ -3,25 +3,24 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
-// v0.3.0 —— 文字 → AI 语音 → silk → 顶掉 QQ 录音文件，让 QQ 自己发 PTT 气泡。
-// 不钩任何发送方法：QQ 的消息发送是运行期转发的，没有可安全挂钩的真实 IMP，
-// 上次冻结就是钩转发 thunk 造成的。这里只钩录音收尾（QQSilkRecorder，真实类，方法各自独立）。
+// v0.3.1 —— 文字 → AI 语音 → silk → 顶掉 QQ 录音文件，让 QQ 自己发 PTT 气泡。
+// 不钩任何发送方法：QQ 的消息发送是运行期转发的，没有可安全挂钩的真实 IMP。
 
 static NSData *gPendingSilk = nil;
 static NSInteger gPendingFrames = 0;
 static NSString *gPendingText = nil;
 static BOOL gBusy = NO;
+static AVAudioPlayer *gPlayer = nil;
+static NSMutableArray *gVoiceCache = nil;
 
-void SLTTSCompose(void);
-
-#pragma mark - 配置
+#pragma mark - 配置存取
 
 static NSString *SLTTSStr(NSString *key) {
     NSString *v = [[NSUserDefaults standardUserDefaults] stringForKey:key];
     return [v isKindOfClass:[NSString class]] ? [v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
 }
 
-static NSString *SLTTSFile(NSString *name) {
+NSString *SLTTSFile(NSString *name) {
     NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
     NSString *dir = [doc stringByAppendingPathComponent:@"ShenglinQQ"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
@@ -31,38 +30,97 @@ static NSString *SLTTSFile(NSString *name) {
 static NSString *SLTTSFirstLine(NSString *path) {
     NSString *s = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     if (!s.length) return @"";
-    NSArray *lines = [s componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
-    for (NSString *l in lines) {
+    for (NSString *l in [s componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
         NSString *t = [l stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         if (t.length) return t;
     }
     return @"";
 }
 
-static NSString *SLTTSKey(void) {
+NSString *SLTTSKeyValue(void) {
     NSString *k = SLTTSStr(@"AWECFishAPIKey");
-    if (!k.length) k = SLTTSStr(@"SLFishKey");
     if (!k.length) k = SLTTSFirstLine(SLTTSFile(@"fish_key.txt"));
     return k;
 }
 
-static NSString *SLTTSVoice(void) {
+void SLTTSSetKey(NSString *v) {
+    [[NSUserDefaults standardUserDefaults] setObject:(v ?: @"") forKey:@"AWECFishAPIKey"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+NSString *SLTTSVoiceValue(void) {
     NSString *v = SLTTSStr(@"AWECFishVoiceType");
-    if (!v.length) v = SLTTSStr(@"SLFishVoice");
     if (!v.length) v = SLTTSFirstLine(SLTTSFile(@"fish_voice.txt"));
     return v;
 }
 
+void SLTTSSetVoice(NSString *v) {
+    [[NSUserDefaults standardUserDefaults] setObject:(v ?: @"") forKey:@"AWECFishVoiceType"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+NSString *SLTTSModelValue(void) {
+    NSString *m = SLTTSStr(@"AWECFishModel");
+    return m.length ? m : @"s2.1-pro-free";
+}
+
+void SLTTSSetModel(NSString *m) {
+    [[NSUserDefaults standardUserDefaults] setObject:(m ?: @"s2.1-pro-free") forKey:@"AWECFishModel"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
+BOOL SLTTSHasPending(void) { return gPendingSilk.length > 0; }
+BOOL SLTTSBusy(void) { return gBusy; }
+
+#pragma mark - 音色列表
+
+void SLTTSFetchVoices(void (^done)(NSArray *items, NSString *err)) {
+    NSString *key = SLTTSKeyValue();
+    if (!key.length) { if (done) done(nil, @"还没填 API Key"); return; }
+    NSString *url = @"https://api.fish.audio/model?page_size=100&self=true";
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    req.timeoutInterval = 30;
+    [req setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
+    [[[NSURLSession sharedSession] dataTaskWithRequest:[req copy] completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSMutableArray *out = [NSMutableArray array];
+        NSString *msg = nil;
+        if (err) msg = err.localizedDescription;
+        else {
+            id json = [NSJSONSerialization JSONObjectWithData:data ?: [NSData data] options:0 error:nil];
+            NSArray *items = nil;
+            if ([json isKindOfClass:[NSArray class]]) items = json;
+            else if ([json isKindOfClass:[NSDictionary class]]) items = json[@"items"] ?: json[@"data"];
+            for (id it in items) {
+                if (![it isKindOfClass:[NSDictionary class]]) continue;
+                NSString *vid = it[@"_id"] ?: it[@"id"];
+                NSString *title = it[@"title"] ?: it[@"name"];
+                if (![vid isKindOfClass:[NSString class]] || !vid.length) continue;
+                [out addObject:@{@"id": vid, @"title": ([title isKindOfClass:[NSString class]] && title.length) ? title : vid}];
+            }
+            if (!out.count && !msg) msg = [NSString stringWithFormat:@"没拉到音色（HTTP %ld）", (long)((NSHTTPURLResponse *)resp).statusCode];
+        }
+        gVoiceCache = out;
+        dispatch_async(dispatch_get_main_queue(), ^{ if (done) done(out, msg); });
+    }] resume];
+}
+
+NSArray *SLTTSVoiceCache(void) { return gVoiceCache; }
+
 #pragma mark - Fish 合成
 
-static void SLTTSFish(NSString *text, void (^done)(NSString *mp3Path, NSString *err)) {
-    NSString *key = SLTTSKey();
-    NSString *ref = SLTTSVoice();
-    if (!key.length) { done(nil, @"没配 Fish Key（写 /Documents/ShenglinQQ/fish_key.txt 或 NSUserDefaults AWECFishAPIKey）"); return; }
-    if (!ref.length) { done(nil, @"没配音色（fish_voice.txt 或 AWECFishVoiceType）"); return; }
+void SLTTSSynthesize(NSString *text, BOOL play, void (^done)(BOOL ok, NSString *err)) {
+    if (gBusy) { if (done) done(NO, @"上一次还在合成"); return; }
+    NSString *key = SLTTSKeyValue();
+    NSString *ref = SLTTSVoiceValue();
+    if (!key.length) { if (done) done(NO, @"先填 Fish API Key"); return; }
+    if (!ref.length) { if (done) done(NO, @"先选音色"); return; }
+    NSString *s = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!s.length) { if (done) done(NO, @"没有文字"); return; }
+    gBusy = YES;
+    SLLog(@"TTS 开始：%@", s);
 
     NSMutableDictionary *body = [@{
-        @"text": text,
+        @"text": s,
         @"reference_id": ref,
         @"format": @"mp3",
         @"mp3_bitrate": @128,
@@ -75,99 +133,101 @@ static void SLTTSFish(NSString *text, void (^done)(NSString *mp3Path, NSString *
     req.timeoutInterval = 60;
     [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
     [req setValue:[@"Bearer " stringByAppendingString:key] forHTTPHeaderField:@"Authorization"];
-    [req setValue:@"s2.1-pro-free" forHTTPHeaderField:@"model"];
+    [req setValue:SLTTSModelValue() forHTTPHeaderField:@"model"];
 
-    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if (err) { SLLog(@"TTS 网络错误 %@", err.localizedDescription); done(nil, err.localizedDescription); return; }
-        NSHTTPURLResponse *h = (NSHTTPURLResponse *)resp;
-        if (h.statusCode != 200 || data.length < 100) {
-            NSString *msg = [NSString stringWithFormat:@"HTTP %ld len=%lu", (long)h.statusCode, (unsigned long)data.length];
-            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data ?: [NSData data] options:0 error:nil];
-            if ([j isKindOfClass:[NSDictionary class]] && j[@"message"]) msg = j[@"message"];
-            SLLog(@"TTS 失败 %@", msg);
-            done(nil, msg);
+    [[[NSURLSession sharedSession] dataTaskWithRequest:[req copy] completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSString *fail = nil;
+        if (err) fail = err.localizedDescription;
+        else {
+            NSHTTPURLResponse *h = (NSHTTPURLResponse *)resp;
+            if (h.statusCode != 200 || data.length < 100) {
+                fail = [NSString stringWithFormat:@"HTTP %ld len=%lu", (long)h.statusCode, (unsigned long)data.length];
+                NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data ?: [NSData data] options:0 error:nil];
+                if ([j isKindOfClass:[NSDictionary class]]) {
+                    NSString *m = j[@"message"] ?: j[@"detail"];
+                    if ([m isKindOfClass:[NSString class]] && m.length) fail = m;
+                }
+            }
+        }
+        if (fail) {
+            SLLog(@"TTS 失败 %@", fail);
+            dispatch_async(dispatch_get_main_queue(), ^{ gBusy = NO; if (done) done(NO, fail); });
             return;
         }
         NSString *p = SLTTSFile(@"tts_src.mp3");
         [[NSFileManager defaultManager] removeItemAtPath:p error:nil];
         [data writeToFile:p atomically:YES];
         SLLog(@"TTS 拿到 mp3 %lu 字节", (unsigned long)data.length);
-        done(p, nil);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (play) {
+                AVAudioSession *as = [AVAudioSession sharedInstance];
+                [as setCategory:AVAudioSessionCategoryPlayback error:nil];
+                [as setActive:YES error:nil];
+                gPlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:p] error:nil];
+                [gPlayer play];
+            }
+            gBusy = NO;
+            if (done) done(YES, nil);
+        });
     }] resume];
 }
 
-#pragma mark - mp3 → PCM 24k int16
+#pragma mark - silk
 
-static void SLTTSPCM(NSString *mp3, void (^done)(NSData *pcm, NSString *err)) {
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        NSError *err = nil;
-        AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:mp3]
-                                                 options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
-        AVAssetTrack *track = [[asset tracksWithMediaType:AVMediaTypeAudio] firstObject];
-        if (!track) { dispatch_async(dispatch_get_main_queue(), ^{ done(nil, @"mp3 无音轨"); }); return; }
-        AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
-        NSDictionary *st = @{
-            AVFormatIDKey: @(kAudioFormatLinearPCM),
-            AVSampleRateKey: @24000,
-            AVNumberOfChannelsKey: @1,
-            AVLinearPCMBitDepthKey: @16,
-            AVLinearPCMIsNonInterleaved: @NO,
-            AVLinearPCMIsFloatKey: @NO,
-            AVLinearPCMIsBigEndianKey: @NO
-        };
-        AVAssetReaderTrackOutput *out = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:st];
-        out.alwaysCopiesSampleData = YES;
-        if (![reader canAddOutput:out]) { dispatch_async(dispatch_get_main_queue(), ^{ done(nil, @"reader 不接受该格式"); }); return; }
-        [reader addOutput:out];
-        [reader startReading];
-        NSMutableData *pcm = [NSMutableData data];
-        while (reader.status == AVAssetReaderStatusReading) {
-            CMSampleBufferRef sb = [out copyNextSampleBuffer];
-            if (!sb) break;
-            CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
-            if (bb) {
-                size_t len = CMBlockBufferGetDataLength(bb);
-                NSMutableData *chunk = [NSMutableData dataWithLength:len];
-                if (CMBlockBufferCopyDataBytes(bb, 0, len, chunk.mutableBytes) == kCMBlockBufferNoErr) [pcm appendData:chunk];
-            }
-            CFRelease(sb);
+static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
+    NSError *err = nil;
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:mp3]
+                                            options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
+    AVAssetTrack *track = [[asset tracksWithMediaType:AVMediaTypeAudio] firstObject];
+    if (!track) { SLLog(@"mp3 无音轨"); return nil; }
+    AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
+    NSDictionary *st = @{
+        AVFormatIDKey: @(kAudioFormatLinearPCM),
+        AVSampleRateKey: @24000,
+        AVNumberOfChannelsKey: @1,
+        AVLinearPCMBitDepthKey: @16,
+        AVLinearPCMIsNonInterleaved: @NO,
+        AVLinearPCMIsFloatKey: @NO,
+        AVLinearPCMIsBigEndianKey: @NO
+    };
+    AVAssetReaderTrackOutput *out = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:st];
+    out.alwaysCopiesSampleData = YES;
+    if (![reader canAddOutput:out]) { SLLog(@"reader 不接受该格式"); return nil; }
+    [reader addOutput:out];
+    [reader startReading];
+    NSMutableData *pcm = [NSMutableData data];
+    while (reader.status == AVAssetReaderStatusReading) {
+        CMSampleBufferRef sb = [out copyNextSampleBuffer];
+        if (!sb) break;
+        CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sb);
+        if (bb) {
+            size_t len = CMBlockBufferGetDataLength(bb);
+            NSMutableData *chunk = [NSMutableData dataWithLength:len];
+            if (CMBlockBufferCopyDataBytes(bb, 0, len, chunk.mutableBytes) == kCMBlockBufferNoErr) [pcm appendData:chunk];
         }
-        SLLog(@"PCM %lu 字节（%.1f 秒）", (unsigned long)pcm.length, pcm.length / 48000.0);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (pcm.length < 480) done(nil, @"PCM 太短");
-            else done(pcm, nil);
-        });
-    });
-}
+        CFRelease(sb);
+    }
+    SLLog(@"PCM %lu 字节（%.1f 秒）", (unsigned long)pcm.length, pcm.length / 48000.0);
+    if (pcm.length < 960) return nil;
 
-#pragma mark - PCM → silk
-
-typedef id (*FEnc)(id, SEL, short *, unsigned long);
-
-static NSData *SLTTSSilk(NSData *pcm, NSInteger *outFrames) {
     Class codecC = NSClassFromString(@"QQSilkCodec");
     Class fileC = NSClassFromString(@"QQSilkFile");
-    if (!codecC || !fileC) { SLLog(@"没有 QQSilkCodec/QQSilkFile"); return nil; }
+    if (!codecC || !fileC) { SLLog(@"找不到 QQSilkCodec/QQSilkFile"); return nil; }
 
     id codec = [[codecC alloc] init];
     SEL setRate = NSSelectorFromString(@"setSilkSampleRate:");
     if ([codec respondsToSelector:setRate]) ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setRate])(codec, setRate, 24000UL);
-    SEL setFrame = NSSelectorFromString(@"setSilkSamplesPerFrame:");
     NSInteger per = 480;
-    if ([codec respondsToSelector:setFrame]) {
-        // 先读默认帧长
-        SEL getF = NSSelectorFromString(@"silkSamplesPerFrame");
-        if ([codec respondsToSelector:getF]) {
-            unsigned long v = ((unsigned long (*)(id, SEL))[codec methodForSelector:getF])(codec, getF);
-            if (v >= 120 && v <= 1200) per = (NSInteger)v;
-        }
+    SEL getF = NSSelectorFromString(@"silkSamplesPerFrame");
+    if ([codec respondsToSelector:getF]) {
+        unsigned long v = ((unsigned long (*)(id, SEL))[codec methodForSelector:getF])(codec, getF);
+        if (v >= 120 && v <= 1200) per = (NSInteger)v;
     }
     SEL setParam = NSSelectorFromString(@"setEncodeParam");
     if ([codec respondsToSelector:setParam]) ((void (*)(id, SEL))[codec methodForSelector:setParam])(codec, setParam);
 
     SEL enc = NSSelectorFromString(@"encode:withSamplesCount:");
-    if (![codec respondsToSelector:enc]) { SLLog(@"QQSilkCodec 没有 encode:withSamplesCount:"); return nil; }
-    FEnc fn = (FEnc)[codec methodForSelector:enc];
+    if (![codec respondsToSelector:enc]) { SLLog(@"没有 encode:withSamplesCount:"); return nil; }
 
     NSString *path = SLTTSFile(@"tts.slk");
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
@@ -181,13 +241,12 @@ static NSData *SLTTSSilk(NSData *pcm, NSInteger *outFrames) {
 
     const short *p = (const short *)pcm.bytes;
     NSInteger total = (NSInteger)(pcm.length / 2);
-    NSInteger frames = 0;
-    NSInteger firstLen = 0;
+    NSInteger frames = 0, firstLen = 0;
+    SEL wf = NSSelectorFromString(@"writeFrame:");
     for (NSInteger off = 0; off + per <= total; off += per) {
-        NSData *d = fn(codec, enc, (short *)(p + off), (unsigned long)per);
+        NSData *d = ((id (*)(id, SEL, short *, unsigned long))[codec methodForSelector:enc])(codec, enc, (short *)(p + off), (unsigned long)per);
         if (!d.length) break;
         if (!frames) firstLen = (NSInteger)d.length;
-        SEL wf = NSSelectorFromString(@"writeFrame:");
         if ([silkFile respondsToSelector:wf]) ((BOOL (*)(id, SEL, id))[silkFile methodForSelector:wf])(silkFile, wf, d);
         frames++;
     }
@@ -203,100 +262,18 @@ static NSData *SLTTSSilk(NSData *pcm, NSInteger *outFrames) {
     return slk.length ? slk : nil;
 }
 
-#pragma mark - 试听
-
-static AVAudioPlayer *gPlayer = nil;
-
-static void SLTTSPlay(NSString *path) {
-    AVAudioSession *as = [AVAudioSession sharedInstance];
-    [as setCategory:AVAudioSessionCategoryPlayback error:nil];
-    [as setActive:YES error:nil];
-    gPlayer = [[AVAudioPlayer alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path] error:nil];
-    [gPlayer prepareToPlay];
-    [gPlayer play];
-}
-
-#pragma mark - 主流程
-
-static void SLTTSRun(NSString *text) {
-    if (gBusy) { SLLog(@"上一次还在合成"); return; }
-    gBusy = YES;
-    SLLog(@"TTS 开始：%@", text);
-    SLTTSFish(text, ^(NSString *mp3, NSString *err) {
-        if (!mp3) { gBusy = NO; SLLog(@"TTS 中止：%@", err ?: @"?"); return; }
-        SLTTSPlay(mp3);
-        SLTTSPCM(mp3, ^(NSData *pcm, NSString *e2) {
-            if (!pcm) { gBusy = NO; SLLog(@"PCM 失败：%@", e2 ?: @"?"); return; }
-            NSInteger frames = 0;
-            NSData *slk = SLTTSSilk(pcm, &frames);
-            if (!slk) { gBusy = NO; SLLog(@"silk 生成失败"); return; }
-            gPendingSilk = slk;
-            gPendingFrames = frames;
-            gPendingText = text;
-            gBusy = NO;
-            SLLog(@"就绪：长按 QQ 录音键 0.3 秒松手即发出");
-        });
-    });
-}
-
-#pragma mark - 输入面板
-
-@interface SLTTSVC : UIViewController
-@property (nonatomic, strong) UITextField *tf;
-@end
-
-@implementation SLTTSVC
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1];
-    UILabel *t = [[UILabel alloc] initWithFrame:CGRectMake(20, 90, self.view.bounds.size.width - 40, 30)];
-    t.text = @"#tts 文字";
-    t.textColor = [UIColor whiteColor];
-    t.font = [UIFont boldSystemFontOfSize:16];
-    [self.view addSubview:t];
-
-    _tf = [[UITextField alloc] initWithFrame:CGRectMake(20, 130, self.view.bounds.size.width - 40, 46)];
-    _tf.backgroundColor = [UIColor colorWithWhite:0.2 alpha:1];
-    _tf.textColor = [UIColor whiteColor];
-    _tf.layer.cornerRadius = 8;
-    _tf.placeholder = @"要发的内容";
-    [self.view addSubview:_tf];
-
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-    b.frame = CGRectMake(20, 196, self.view.bounds.size.width - 40, 44);
-    b.backgroundColor = [UIColor colorWithWhite:0.26 alpha:1];
-    b.layer.cornerRadius = 8;
-    [b setTitle:@"合成并试听" forState:UIControlStateNormal];
-    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [b addTarget:self action:@selector(go) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:b];
-
-    UIButton *x = [UIButton buttonWithType:UIButtonTypeSystem];
-    x.frame = CGRectMake(20, 252, self.view.bounds.size.width - 40, 44);
-    [x setTitle:@"关闭" forState:UIControlStateNormal];
-    [x setTitleColor:[UIColor lightGrayColor] forState:UIControlStateNormal];
-    [x addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:x];
-    [_tf becomeFirstResponder];
-}
-- (void)go {
-    NSString *s = [_tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([s hasPrefix:@"#tts"]) s = [[s substringFromIndex:4] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!s.length) { [_tf becomeFirstResponder]; return; }
-    SLTTSRun(s);
-}
-- (void)close { [self dismissViewControllerAnimated:YES completion:nil]; }
-@end
-
-void SLTTSCompose(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *w = [UIApplication sharedApplication].keyWindow;
-        UIViewController *top = w.rootViewController;
-        while (top.presentedViewController) top = top.presentedViewController;
-        if (!top) return;
-        SLTTSVC *vc = [[SLTTSVC alloc] init];
-        vc.modalPresentationStyle = UIModalPresentationFullScreen;
-        [top presentViewController:vc animated:YES completion:nil];
+void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
+    SLTTSSynthesize(text, NO, ^(BOOL ok, NSString *err) {
+        if (!ok) { if (done) done(NO, err); return; }
+        NSString *mp3 = SLTTSFile(@"tts_src.mp3");
+        NSInteger frames = 0;
+        NSData *slk = SLTTSSilkFromMP3(mp3, &frames);
+        if (!slk) { if (done) done(NO, @"silk 生成失败（看日志）"); return; }
+        gPendingSilk = slk;
+        gPendingFrames = frames;
+        gPendingText = text;
+        SLLog(@"就绪：长按 QQ 录音键 0.3 秒松手即发出");
+        if (done) done(YES, nil);
     });
 }
 
@@ -337,7 +314,9 @@ void SLTTSInstallHooks(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         SLTTSInstall("QQSilkRecorder", "onRecordStop");
         SLTTSInstall("QQSilkRecorder", "stop");
-        SLLog(@"声临 TTS 就绪（长按球 → 输入 → 合成 → 长按录音键松手发送） key=%@ voice=%@",
-              SLTTSKey().length ? @"有" : @"无", SLTTSVoice().length ? @"有" : @"无");
+        SLLog(@"声临 TTS 就绪 key=%@ voice=%@ model=%@",
+              SLTTSKeyValue().length ? @"有" : @"无",
+              SLTTSVoiceValue().length ? @"有" : @"无",
+              SLTTSModelValue());
     });
 }

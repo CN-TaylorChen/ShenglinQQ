@@ -9,7 +9,7 @@ static const NSInteger kSLQBallTag = 0x5B1A01;
 static __weak UIButton *gSLQBall = nil;
 
 void SLProbeRun(void);
-void SLTTSCompose(void);
+void SLQQSettingsOpen(void);
 
 #pragma mark - 日志页
 
@@ -168,18 +168,24 @@ void SLTTSCompose(void);
 
 - (void)onLong:(UILongPressGestureRecognizer *)g {
     if (g.state != UIGestureRecognizerStateBegan) return;
-    SLTTSCompose();
+    SLQShowLog();
 }
 
 - (void)onTap {
-    UIWindow *w = self.window ?: [UIApplication sharedApplication].keyWindow;
-    UIViewController *top = w.rootViewController;
-    while (top.presentedViewController) top = top.presentedViewController;
-    if (!top) return;
-    if ([top isKindOfClass:[SLQLogVC class]]) return;
-    SLQLogVC *vc = [[SLQLogVC alloc] init];
-    vc.modalPresentationStyle = UIModalPresentationFullScreen;
-    [top presentViewController:vc animated:YES completion:nil];
+    SLQQSettingsOpen();
+}
+
+void SLQShowLog(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *w = [UIApplication sharedApplication].keyWindow;
+        UIViewController *top = w.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        if (!top) return;
+        if ([top isKindOfClass:[SLQLogVC class]]) return;
+        SLQLogVC *vc = [[SLQLogVC alloc] init];
+        vc.modalPresentationStyle = UIModalPresentationFullScreen;
+        [top presentViewController:vc animated:YES completion:nil];
+    });
 }
 
 - (void)onPan:(UIPanGestureRecognizer *)g {

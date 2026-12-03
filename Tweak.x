@@ -11,7 +11,7 @@
 #import "SLQLogUI.h"
 #import "SLProbe2.h"
 void SLTTSInstallHooks(void);
-void SLTTSCompose(void);
+void SLQQSettingsOpen(void);
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
@@ -138,7 +138,7 @@ static void SLInstallChatProbe(void) {
 
 %ctor {
     @autoreleasepool {
-        SLLog(@"==== 声临·QQ版 v0.3.0 loading into %@ ====", [[NSBundle mainBundle] bundleIdentifier]);
+        SLLog(@"==== 声临·QQ版 v0.3.1 loading into %@ ====", [[NSBundle mainBundle] bundleIdentifier]);
         SLLog(@"QQ 日志路径 = %@", [SLLog filePath] ?: @"(不可写)");
         @try { SLInstallChatProbe(); } @catch (NSException *e) { SLLog(@"QQ 探针装配失败 %@", e); }
         @try { SLQInstall(); } @catch (NSException *e) { SLLog(@"QQ 球装配失败 %@", e); }
