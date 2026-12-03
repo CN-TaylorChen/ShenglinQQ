@@ -215,16 +215,23 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
     if (!codecC || !fileC) { SLLog(@"找不到 QQSilkCodec/QQSilkFile"); return nil; }
 
     id codec = [[codecC alloc] init];
+    // 顺序很重要：先把采样率/帧长/码率写进去，再 setEncodeParam 初始化解码器；
+    // 上一版是「先读帧长再 setEncodeParam」，帧长拿到 0 时会喂错样本数，编码器卡住等数据 → 主线程看起来死了
     SEL setRate = NSSelectorFromString(@"setSilkSampleRate:");
     if ([codec respondsToSelector:setRate]) ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setRate])(codec, setRate, 24000UL);
+    SEL setPer = NSSelectorFromString(@"setSilkSamplesPerFrame:");
+    if ([codec respondsToSelector:setPer]) ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setPer])(codec, setPer, 480UL);
+    SEL setBit = NSSelectorFromString(@"setSilkBitRate:");
+    if ([codec respondsToSelector:setBit]) ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setBit])(codec, setBit, 24000UL);
     NSInteger per = 480;
+    SEL setParam = NSSelectorFromString(@"setEncodeParam");
+    if ([codec respondsToSelector:setParam]) { ((void (*)(id, SEL))[codec methodForSelector:setParam])(codec, setParam); }
     SEL getF = NSSelectorFromString(@"silkSamplesPerFrame");
     if ([codec respondsToSelector:getF]) {
         unsigned long v = ((unsigned long (*)(id, SEL))[codec methodForSelector:getF])(codec, getF);
+        SLLog(@"编码器帧长 = %lu", v);
         if (v >= 120 && v <= 1200) per = (NSInteger)v;
     }
-    SEL setParam = NSSelectorFromString(@"setEncodeParam");
-    if ([codec respondsToSelector:setParam]) ((void (*)(id, SEL))[codec methodForSelector:setParam])(codec, setParam);
 
     SEL enc = NSSelectorFromString(@"encode:withSamplesCount:");
     if (![codec respondsToSelector:enc]) { SLLog(@"没有 encode:withSamplesCount:"); return nil; }
@@ -243,12 +250,19 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
     NSInteger total = (NSInteger)(pcm.length / 2);
     NSInteger frames = 0, firstLen = 0;
     SEL wf = NSSelectorFromString(@"writeFrame:");
-    for (NSInteger off = 0; off + per <= total; off += per) {
-        NSData *d = ((id (*)(id, SEL, short *, unsigned long))[codec methodForSelector:enc])(codec, enc, (short *)(p + off), (unsigned long)per);
-        if (!d.length) break;
-        if (!frames) firstLen = (NSInteger)d.length;
-        if ([silkFile respondsToSelector:wf]) ((BOOL (*)(id, SEL, id))[silkFile methodForSelector:wf])(silkFile, wf, d);
-        frames++;
+    NSInteger cap = 3000;   // 60 秒上限，防止异常数据把循环拖死
+    for (NSInteger off = 0; off + per <= total && frames < cap; off += per) {
+        @autoreleasepool {
+            NSData *d = ((id (*)(id, SEL, short *, unsigned long))[codec methodForSelector:enc])(codec, enc, (short *)(p + off), (unsigned long)per);
+            if (!d.length) { SLLog(@"第 %ld 帧编码返回空，停止", (long)frames); frames = -1; }
+            else {
+                if (frames == 0) firstLen = (NSInteger)d.length;
+                if ([silkFile respondsToSelector:wf]) ((BOOL (*)(id, SEL, id))[silkFile methodForSelector:wf])(silkFile, wf, d);
+                frames++;
+            }
+        }
+        if (frames < 0) { frames = 0; break; }
+        if (frames % 100 == 0) SLLog(@"编码进度 %ld/%ld", (long)frames, (long)(total / per));
     }
     SEL closeS = NSSelectorFromString(@"closeFile");
     if ([silkFile respondsToSelector:closeS]) ((BOOL (*)(id, SEL))[silkFile methodForSelector:closeS])(silkFile, closeS);
@@ -265,15 +279,21 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
 void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
     SLTTSSynthesize(text, NO, ^(BOOL ok, NSString *err) {
         if (!ok) { if (done) done(NO, err); return; }
-        NSString *mp3 = SLTTSFile(@"tts_src.mp3");
-        NSInteger frames = 0;
-        NSData *slk = SLTTSSilkFromMP3(mp3, &frames);
-        if (!slk) { if (done) done(NO, @"silk 生成失败（看日志）"); return; }
-        gPendingSilk = slk;
-        gPendingFrames = frames;
-        gPendingText = text;
-        SLLog(@"就绪：长按 QQ 录音键 0.3 秒松手即发出");
-        if (done) done(YES, nil);
+        // 解码 + 逐帧编码必须离开主线程：上一版在主线程里跑整段，面板直接卡死
+        dispatch_async(dispatch_get_global_queue(0, 0), ^{
+            @autoreleasepool {
+                NSInteger frames = 0;
+                NSData *slk = SLTTSSilkFromMP3(SLTTSFile(@"tts_src.mp3"), &frames);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (!slk) { if (done) done(NO, @"silk 生成失败（看日志）"); return; }
+                    gPendingSilk = slk;
+                    gPendingFrames = frames;
+                    gPendingText = text;
+                    SLLog(@"就绪：长按 QQ 录音键 0.3 秒松手即发出");
+                    if (done) done(YES, nil);
+                });
+            }
+        });
     });
 }
 
