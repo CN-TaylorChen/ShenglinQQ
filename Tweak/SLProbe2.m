@@ -94,6 +94,7 @@ static NSInteger SL2TypeCount(const char *t) {
         while (*p && strchr("rnNoORV", *p)) p++;   // 限定符
         if (!*p) break;
         char c = *p++;
+        if (c == ':') { while (*p && (*p == '-' || (*p >= '0' && *p <= '9'))) p++; continue; }
         n++;
         if (c == '@') {
             if (*p == '?') { p++; }
@@ -121,6 +122,13 @@ static BOOL SL2Safe(Method m, NSUInteger argc) {
 }
 
 static BOOL SL2Install(NSString *className, NSString *selName, IMP newImp, IMP *outOrig, NSUInteger argc) {
+    NSUInteger realArgc = 0;
+    for (NSUInteger i = 0; i < selName.length; i++) {
+        if ([selName characterAtIndex:i] == ':') realArgc++;
+    }
+    if (realArgc != argc) {
+        SLLog(@"P2 参数个数对不上（传 %lu 实际 %lu）：%@", (unsigned long)argc, (unsigned long)realArgc, selName);
+    }
     Class c = SL2Class(className);
     if (!c) { SLLog(@"P2 类缺失：%@", className); return NO; }
     SEL sel = NSSelectorFromString(selName);
@@ -156,8 +164,8 @@ static id SL2HookSendPtt(id s, SEL sel, id audio, id ph, id attrs, id save, id s
     return gOrigSendPtt(s, sel, audio, ph, attrs, save, send);
 }
 
-typedef id (*SL2Fn4)(id, SEL, id, id, id);
-static SL2Fn4 gOrigSendAudioPlaceholder = NULL;
+typedef id (*SL2Fn3s)(id, SEL, id, id);
+static SL2Fn3s gOrigSendAudioPlaceholder = NULL;
 
 static id SL2HookSendAudioPlaceholder(id s, SEL sel, id attrs, id audio, id send) {
     @autoreleasepool {
@@ -166,7 +174,7 @@ static id SL2HookSendAudioPlaceholder(id s, SEL sel, id attrs, id audio, id send
         SL2DumpObj(@"msgAttributeInfos", attrs);
     }
     if (!gOrigSendAudioPlaceholder) return nil;
-    return gOrigSendAudioPlaceholder(s, sel, attrs, audio, send);
+    return gOrigSendAudioPlaceholder(s, sel, attrs, audio);
 }
 
 typedef id (*SL2Fn7)(id, SEL, id, id, id, id, id, id);
@@ -253,9 +261,9 @@ void SLProbe2Install(void) {
                    }), (IMP *)&gOrigSendPtt, 5);
 
         SL2Install(handler, @"sendAudioPlacehodlerMsgWithMsgAttributeInfos:audioModel:",
-                   imp_implementationWithBlock(^(id s, id attrs, id audio, id send) {
-                       return SL2HookSendAudioPlaceholder(s, NSSelectorFromString(@"sendAudioPlacehodlerMsgWithMsgAttributeInfos:audioModel:"), attrs, audio, send);
-                   }), (IMP *)&gOrigSendAudioPlaceholder, 3);
+                   imp_implementationWithBlock(^(id s, id attrs, id audio) {
+                       return SL2HookSendAudioPlaceholder(s, NSSelectorFromString(@"sendAudioPlacehodlerMsgWithMsgAttributeInfos:audioModel:"), attrs, audio, nil);
+                   }), (IMP *)&gOrigSendAudioPlaceholder, 2);
 
         SL2Install(handler, @"createPttAudioInfoModel:author:",
                    imp_implementationWithBlock(^(id s, id a, id b) {
