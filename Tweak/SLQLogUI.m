@@ -2,6 +2,8 @@
 #import "SLLog.h"
 #import <objc/runtime.h>
 
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
 static NSString *const kSLQBallCenterKey = @"SLQBallCenter";
 static const NSInteger kSLQBallTag = 0x5B1A01;
 
@@ -230,7 +232,7 @@ void SLQInstall(void) {
     Method m = class_getInstanceMethod(wc, sel);
     if (m) {
         IMP orig = method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id self_, void) {
+        method_setImplementation(m, imp_implementationWithBlock(^(id self_) {
             ((void (*)(id, SEL))orig)(self_, sel);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ SLQAttachBall(); });
