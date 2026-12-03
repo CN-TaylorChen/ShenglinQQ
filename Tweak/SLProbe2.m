@@ -149,17 +149,34 @@ static BOOL SL2Install(NSString *className, NSString *selName, IMP newImp, IMP *
 typedef id (*SL2Fn5)(id, SEL, id, id, id, id, id);
 static SL2Fn5 gOrigSendPtt = NULL;
 
+// 发送路径上只做这一件事：把指针存下来，立刻返回。
+// 任何 description / KVC / 写文件都不能在这里做 —— QQ 发送时持着自己的锁，
+// 上一版就是在这里同步解析对象，直接把 QQ 卡死了。
+static void SL2ScheduleDump(NSString *tag, id a, id b, id c) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(0, 0), ^{
+        @autoreleasepool {
+            @try {
+                SLLog(@"P2 [延迟解析] %@", tag);
+                SL2DumpObj(@"audioModel", a);
+                SL2DumpObj(@"placeholderMsgInfo", b);
+                SL2DumpObj(@"msgAttributeInfos", c);
+            } @catch (NSException *e) {
+                SLLog(@"P2 解析异常 %@", e);
+            }
+        }
+    });
+}
+
 static id SL2HookSendPtt(id s, SEL sel, id audio, id ph, id attrs, id save, id send) {
-    @autoreleasepool {
-        gLastAudio = audio;
-        gLastAttrs = attrs;
-        gLastPlaceholder = ph;
-        SLLog(@"P2 ===== 抓到手动发语音 =====");
-        SL2DumpObj(@"audioModel", audio);
-        SL2DumpObj(@"placeholderMsgInfo", ph);
-        SL2DumpObj(@"msgAttributeInfos", attrs);
-        SLLog(@"P2 参数已缓存，口令可以直接复用这套 msgAttributeInfos");
-    }
+    gLastAudio = audio;
+    gLastAttrs = attrs;
+    gLastPlaceholder = ph;
+    SLLog(@"P2 命中 sendPtt：%@ / %@ / %@",
+          NSStringFromClass(object_getClass(audio)),
+          NSStringFromClass(object_getClass(ph)),
+          NSStringFromClass(object_getClass(attrs)));
+    SL2ScheduleDump(@"sendPtt", audio, ph, attrs);
     if (!gOrigSendPtt) return nil;
     return gOrigSendPtt(s, sel, audio, ph, attrs, save, send);
 }
@@ -168,11 +185,8 @@ typedef id (*SL2Fn3s)(id, SEL, id, id);
 static SL2Fn3s gOrigSendAudioPlaceholder = NULL;
 
 static id SL2HookSendAudioPlaceholder(id s, SEL sel, id attrs, id audio, id send) {
-    @autoreleasepool {
-        SLLog(@"P2 ===== 抓到 sendAudioPlaceholderMsg =====");
-        SL2DumpObj(@"audioModel", audio);
-        SL2DumpObj(@"msgAttributeInfos", attrs);
-    }
+    SLLog(@"P2 命中 sendAudioPlaceholder");
+    SL2ScheduleDump(@"sendAudioPlaceholder", audio, nil, attrs);
     if (!gOrigSendAudioPlaceholder) return nil;
     return gOrigSendAudioPlaceholder(s, sel, attrs, audio);
 }
@@ -181,14 +195,8 @@ typedef id (*SL2Fn7)(id, SEL, id, id, id, id, id, id);
 static SL2Fn7 gOrigSendAiVoice = NULL;
 
 static id SL2HookSendAiVoice(id s, SEL sel, id groupCode, id voiceType, id timbre, id text, id attrs, id blk) {
-    @autoreleasepool {
-        SLLog(@"P2 ===== 抓到 AI 语音发送 =====");
-        SL2DumpObj(@"groupCode", groupCode);
-        SL2DumpObj(@"voiceType", voiceType);
-        SL2DumpObj(@"voiceTimbreID", timbre);
-        SL2DumpObj(@"text", text);
-        SL2DumpObj(@"msgAttributeInfos", attrs);
-    }
+    SLLog(@"P2 命中 sendAiVoice (voiceType=%@ timbre=%@)", voiceType, timbre);
+    SL2ScheduleDump(@"sendAiVoice", text, timbre, attrs);
     if (!gOrigSendAiVoice) return nil;
     return gOrigSendAiVoice(s, sel, groupCode, voiceType, timbre, text, attrs, blk);
 }
@@ -212,34 +220,14 @@ static id SL2HookCreatePttModel(id s, SEL sel, id a, id b) {
 }
 
 
-typedef id (*SL2Fn4b)(id, SEL, id, id, id, id);
-static SL2Fn4b gOrigSendMsg = NULL;
-
-static id SL2HookSendMsg(id s, SEL sel, id msgId, id elements, id attrs, id blk) {
-    @autoreleasepool {
-        SLLog(@"P2 ===== 抓到 sendMsgWithMsgId =====");
-        SL2DumpObj(@"msgId", msgId);
-        SL2DumpObj(@"elements", elements);
-        SL2DumpObj(@"msgAttributeInfos", attrs);
-    }
-    if (!gOrigSendMsg) return nil;
-    return gOrigSendMsg(s, sel, msgId, elements, attrs, blk);
-}
-
 typedef id (*SL2Fn2)(id, SEL, id, id);
 static SL2Fn2 gOrigCollectPttModel = NULL;
 
 static id SL2HookCollectCreate(id s, SEL sel, id a, id author) {
     id r = nil;
-    @autoreleasepool {
-        SLLog(@"P2 ===== NTAIOMenuCollectPttModel createPttAudioInfoModel 入参 =====");
-        SL2DumpObj(@"param1", a);
-        SL2DumpObj(@"author", author);
-        if (gOrigCollectPttModel) {
-            r = gOrigCollectPttModel(s, sel, a, author);
-            SL2DumpObj(@"result", r);
-        }
-    }
+    if (gOrigCollectPttModel) r = gOrigCollectPttModel(s, sel, a, author);
+    SLLog(@"P2 命中 collect.createPttAudioInfoModel，返回 %@", NSStringFromClass(object_getClass(r)));
+    SL2ScheduleDump(@"collect.createPttAudioInfoModel", a, r, nil);
     return r;
 }
 
@@ -274,11 +262,6 @@ void SLProbe2Install(void) {
                    imp_implementationWithBlock(^(id s, id g, id vt, id tb, id txt, id attrs, id blk) {
                        return SL2HookSendAiVoice(s, NSSelectorFromString(@"sendAiVoiceMsgWithGroupCode:voiceType:voiceTimbreID:text:msgAttributeInfos:sendMsgResultBlock:"), g, vt, tb, txt, attrs, blk);
                    }), (IMP *)&gOrigSendAiVoice, 6);
-
-        SL2Install(handler, @"sendMsgWithMsgId:elements:msgAttributeInfos:sendMsgResultBlock:",
-                   imp_implementationWithBlock(^(id s, id msgId, id elems, id attrs, id blk) {
-                       return SL2HookSendMsg(s, NSSelectorFromString(@"sendMsgWithMsgId:elements:msgAttributeInfos:sendMsgResultBlock:"), msgId, elems, attrs, blk);
-                   }), (IMP *)&gOrigSendMsg, 4);
 
         SL2Install(@"NTAIOMenuCollectPttModel", @"createPttAudioInfoModel:author:",
                    imp_implementationWithBlock(^(id s, id a, id author) {
