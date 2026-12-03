@@ -174,16 +174,17 @@ void SLTTSSynthesize(NSString *text, BOOL play, void (^done)(BOOL ok, NSString *
 
 #pragma mark - silk
 
-static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
+static NSData *SLDecodePCM(NSString *mp3, NSInteger rate) {
     NSError *err = nil;
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:mp3]
                                             options:@{AVURLAssetPreferPreciseDurationAndTimingKey: @YES}];
     AVAssetTrack *track = [[asset tracksWithMediaType:AVMediaTypeAudio] firstObject];
     if (!track) { SLLog(@"mp3 无音轨"); return nil; }
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
+    if (!reader) { SLLog(@"reader 建不起来"); return nil; }
     NSDictionary *st = @{
         AVFormatIDKey: @(kAudioFormatLinearPCM),
-        AVSampleRateKey: @24000,
+        AVSampleRateKey: @(rate),
         AVNumberOfChannelsKey: @1,
         AVLinearPCMBitDepthKey: @16,
         AVLinearPCMIsNonInterleaved: @NO,
@@ -192,7 +193,7 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
     };
     AVAssetReaderTrackOutput *out = [[AVAssetReaderTrackOutput alloc] initWithTrack:track outputSettings:st];
     out.alwaysCopiesSampleData = YES;
-    if (![reader canAddOutput:out]) { SLLog(@"reader 不接受该格式"); return nil; }
+    if (![reader canAddOutput:out]) { SLLog(@"reader 不接受 %ld Hz", (long)rate); return nil; }
     [reader addOutput:out];
     [reader startReading];
     NSMutableData *pcm = [NSMutableData data];
@@ -207,110 +208,232 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
         }
         CFRelease(sb);
     }
-    SLLog(@"PCM %lu 字节（%.1f 秒）", (unsigned long)pcm.length, pcm.length / 48000.0);
-    if (pcm.length < 960) return nil;
+    return pcm.length ? pcm : nil;
+}
 
+// 所有 codec 调用都放到临时线程上跑，超时即判定“卡住”，面板绝不被拖死
+static BOOL SLLCallSetUL(id obj, SEL sel, unsigned long v, double timeout, NSInteger *stuck) {
+    if (![obj respondsToSelector:sel]) return NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL ok = NO;
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        @autoreleasepool {
+            @try {
+                ((void (*)(id, SEL, unsigned long))[obj methodForSelector:sel])(obj, sel, v);
+                ok = YES;
+            } @catch (NSException *e) { }
+        }
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+        if (stuck) *stuck = 1;
+        return NO;
+    }
+    return ok;
+}
+
+static BOOL SLLCallVoid(id obj, SEL sel, double timeout, NSInteger *stuck) {
+    if (![obj respondsToSelector:sel]) return NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL ok = NO;
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        @autoreleasepool {
+            @try {
+                ((void (*)(id, SEL))[obj methodForSelector:sel])(obj, sel);
+                ok = YES;
+            } @catch (NSException *e) { }
+        }
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+        if (stuck) *stuck = 1;
+        return NO;
+    }
+    return ok;
+}
+
+static NSData *SLEncodeOne(id codec, SEL sel, BOOL oneFrame, short *p, NSInteger per) {
+    @try {
+        if (oneFrame) {
+            id r = ((id (*)(id, SEL, void *, unsigned int, unsigned int))[codec methodForSelector:sel])(codec, sel, (void *)p, (unsigned int)(per * 2), (unsigned int)per);
+            if ([r isKindOfClass:[NSData class]] && [r length]) return r;
+            return nil;
+        }
+        id r = ((id (*)(id, SEL, short *, unsigned long))[codec methodForSelector:sel])(codec, sel, p, (unsigned long)per);
+        if ([r isKindOfClass:[NSData class]] && [r length]) return r;
+    } @catch (NSException *e) { }
+    return nil;
+}
+
+static NSData *SLEncodeOneTimed(id codec, SEL sel, BOOL oneFrame, short *p, NSInteger per, double timeout, NSInteger *stuck) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *res = nil;
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        @autoreleasepool { res = SLEncodeOne(codec, sel, oneFrame, p, per); }
+        dispatch_semaphore_signal(sem);
+    });
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
+        if (stuck) *stuck = 1;
+        return nil;
+    }
+    return res;
+}
+
+// 备用：按 silk v3 容器自己拼（0x02 + "#!SILK_V3" + 每帧[长度16LE][payload] + FFFF）
+static NSData *SLSilkAssemble(NSArray *frames) {
+    NSMutableData *d = [NSMutableData data];
+    unsigned char hdr[10] = {0x02, '#', '!', 'S', 'I', 'L', 'K', '_', 'V', '3'};
+    [d appendBytes:hdr length:10];
+    for (NSData *f in frames) {
+        unsigned short L = (unsigned short)f.length;
+        [d appendBytes:&L length:2];
+        [d appendData:f];
+    }
+    unsigned short end = 0xFFFF;
+    [d appendBytes:&end length:2];
+    return d;
+}
+
+static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
     Class codecC = NSClassFromString(@"QQSilkCodec");
     Class fileC = NSClassFromString(@"QQSilkFile");
     if (!codecC || !fileC) { SLLog(@"找不到 QQSilkCodec/QQSilkFile"); return nil; }
 
-    SLLog(@"S0 codec alloc");
-    id codec = [[codecC alloc] init];
-    @try { SLLog(@"S1 codec init ok %@", codec); } @catch (NSException *e) { SLLog(@"S1 init 异常"); return nil; }
-
     SEL setRate = NSSelectorFromString(@"setSilkSampleRate:");
-    if ([codec respondsToSelector:setRate]) {
-        ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setRate])(codec, setRate, 24000UL);
-        SLLog(@"S2 rate=24000 ok");
-    } else SLLog(@"S2 没有 setSilkSampleRate:");
-
-    SEL setParam = NSSelectorFromString(@"setEncodeParam");
-    if ([codec respondsToSelector:setParam]) {
-        ((void (*)(id, SEL))[codec methodForSelector:setParam])(codec, setParam);
-        SLLog(@"S3 setEncodeParam ok");
-    } else SLLog(@"S3 没有 setEncodeParam");
-
-    SEL allocBuf = NSSelectorFromString(@"allocEncodeBuffer");
-    if ([codec respondsToSelector:allocBuf]) {
-        BOOL b = ((BOOL (*)(id, SEL))[codec methodForSelector:allocBuf])(codec, allocBuf);
-        SLLog(@"S4 allocEncodeBuffer=%d", (int)b);
-    }
-
-    NSInteger per = 480;
-    SEL getF = NSSelectorFromString(@"silkSamplesPerFrame");
-    if ([codec respondsToSelector:getF]) {
-        unsigned long v = ((unsigned long (*)(id, SEL))[codec methodForSelector:getF])(codec, getF);
-        SLLog(@"S5 codec 帧长默认=%lu", v);
-        if (v >= 120 && v <= 1200) per = (NSInteger)v;
-    }
     SEL setPer = NSSelectorFromString(@"setSilkSamplesPerFrame:");
-    if (per != 480 && [codec respondsToSelector:setPer]) {
-        ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setPer])(codec, setPer, 480UL);
-        if ([codec respondsToSelector:setParam]) ((void (*)(id, SEL))[codec methodForSelector:setParam])(codec, setParam);
-        per = 480;
-        SLLog(@"S6 强制 480 后重新 setEncodeParam");
-    }
-
+    SEL setParam = NSSelectorFromString(@"setEncodeParam");
+    SEL allocBuf = NSSelectorFromString(@"allocEncodeBuffer");
     SEL enc = NSSelectorFromString(@"encode:withSamplesCount:");
     SEL encOne = NSSelectorFromString(@"encodeOneFrame:length:withSamplesCount:");
-    if (![codec respondsToSelector:enc] && ![codec respondsToSelector:encOne]) {
-        SLLog(@"S7 两种 encode 都没有"); return nil;
+
+    long rates[3] = {24000, 16000, 8000};
+    unsigned long pers[3] = {480, 320, 160};
+
+    id winner = nil;
+    NSData *winnerPCM = nil;
+    SEL winnerSel = enc;
+    BOOL winnerOne = NO;
+    unsigned long winnerPer = 0;
+    long winnerRate = 0;
+    NSData *firstFrame = nil;
+
+    for (int i = 0; i < 3 && !winner; i++) {
+        @autoreleasepool {
+            long rate = rates[i];
+            NSData *pcm = SLDecodePCM(mp3, rate);
+            if (pcm.length < (NSUInteger)(pers[i] * 2 * 4)) { SLLog(@"V%ld PCM 不足 %lu 字节", rate, (unsigned long)pcm.length); continue; }
+            SLLog(@"V%ld PCM %lu 字节（%.1f 秒）", rate, (unsigned long)pcm.length, pcm.length / (double)(rate * 2));
+
+            id c = [[codecC alloc] init];
+            NSInteger stuck = 0;
+            if (rate != 8000) {
+                if (SLLCallSetUL(c, setRate, (unsigned long)rate, 4, &stuck)) SLLog(@"V%ld setRate ok", rate);
+                else { SLLog(@"V%ld setRate 卡/失败，跳过", rate); continue; }
+            }
+            if (SLLCallSetUL(c, setPer, pers[i], 4, &stuck)) SLLog(@"V%ld setPer=%lu ok", rate, pers[i]);
+            else SLLog(@"V%ld setPer 卡/失败", rate);
+
+            // setEncodeParam 是上一版挂死的地方：这里只给 6 秒，卡住就整组放弃，继续下一组
+            stuck = 0;
+            if (SLLCallVoid(c, setParam, 6, &stuck)) SLLog(@"V%ld setEncodeParam ok", rate);
+            else {
+                SLLog(@"V%ld setEncodeParam 卡住=%ld，跳过这组", rate, (long)stuck);
+                continue;
+            }
+            NSInteger bufStuck = 0;
+            if (SLLCallVoid(c, allocBuf, 4, &bufStuck)) SLLog(@"V%ld allocEncodeBuffer ok", rate);
+
+            NSInteger eStuck = 0;
+            NSData *f = SLEncodeOneTimed(c, enc, NO, (short *)pcm.bytes, pers[i], 8, &eStuck);
+            if (!f.length) {
+                SLLog(@"V%ld encode 首帧空 卡=%ld，换 encodeOneFrame", rate, (long)eStuck);
+                NSInteger s2 = 0;
+                f = SLEncodeOneTimed(c, encOne, YES, (short *)pcm.bytes, pers[i], 8, &s2);
+                if (f.length) { winnerSel = encOne; winnerOne = YES; }
+            }
+            if (f.length) {
+                SLLog(@"V%ld 编出首帧 %lu 字节", rate, (unsigned long)f.length);
+                winner = c; winnerPCM = pcm; winnerPer = pers[i]; winnerRate = rate; firstFrame = f;
+                if (!winnerOne) { winnerSel = enc; }
+                break;
+            }
+            SLLog(@"V%ld 编不出帧", rate);
+        }
     }
+
+    if (!winner) {
+        // 最后一招：完全不调任何参数接口（setEncodeParam 一旦挂死就绕开它），直接用默认参数裸编
+        NSData *pcm = SLDecodePCM(mp3, 8000);
+        if (pcm.length > 960) {
+            id c = [[codecC alloc] init];
+            NSInteger st = 0;
+            NSData *f = SLEncodeOneTimed(c, enc, NO, (short *)pcm.bytes, 160, 8, &st);
+            if (!f.length) {
+                st = 0;
+                f = SLEncodeOneTimed(c, encOne, YES, (short *)pcm.bytes, 160, 8, &st);
+                if (f.length) { winnerSel = encOne; winnerOne = YES; }
+            }
+            if (f.length) {
+                SLLog(@"裸编码成功 首帧=%lu 字节", (unsigned long)f.length);
+                winner = c; winnerPCM = pcm; winnerPer = 160; winnerRate = 8000; firstFrame = f;
+            } else {
+                SLLog(@"裸编码也不行 卡=%ld", (long)st);
+            }
+        }
+    }
+    if (!winner) { SLLog(@"三组采样率全编不出帧，放弃（codec 不可用）"); return nil; }
+
+    NSMutableArray *framesArr = [NSMutableArray array];
+    [framesArr addObject:firstFrame];
+    const short *p = (const short *)winnerPCM.bytes;
+    NSInteger total = (NSInteger)(winnerPCM.length / 2);
+    NSInteger cap = 6000;
+    for (NSInteger off = (NSInteger)winnerPer; off + (NSInteger)winnerPer <= total && (NSInteger)framesArr.count < cap; off += (NSInteger)winnerPer) {
+        @autoreleasepool {
+            NSData *d = SLEncodeOne(winner, winnerSel, winnerOne, (short *)(p + off), (NSInteger)winnerPer);
+            if (!d.length) { SLLog(@"编码在第 %ld 帧断掉", (long)framesArr.count); break; }
+            [framesArr addObject:d];
+        }
+        if (framesArr.count % 100 == 0) SLLog(@"进度 %ld 帧", (long)framesArr.count);
+    }
+    NSInteger frames = (NSInteger)framesArr.count;
+    SLLog(@"编码结束 帧=%ld 采样率=%ld 帧长=%lu", (long)frames, winnerRate, winnerPer);
 
     NSString *path = SLTTSFile(@"tts.slk");
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
-    SEL initS = NSSelectorFromString(@"initWithFilePath:usage:");
-    id silkFile = [fileC alloc];
-    silkFile = ((id (*)(id, SEL, id, int))[silkFile methodForSelector:initS])(silkFile, initS, path, 0);
-    SLLog(@"S8 silkFile init <%@>", NSStringFromClass(object_getClass(silkFile)));
-    SEL openS = NSSelectorFromString(@"openFile");
-    if ([silkFile respondsToSelector:openS]) {
-        BOOL b = ((BOOL (*)(id, SEL))[silkFile methodForSelector:openS])(silkFile, openS);
-        SLLog(@"S9 openFile=%d", (int)b);
-    }
-    SEL hdr = NSSelectorFromString(@"writeSilkHeader");
-    if ([silkFile respondsToSelector:hdr]) {
-        BOOL b = ((BOOL (*)(id, SEL))[silkFile methodForSelector:hdr])(silkFile, hdr);
-        SLLog(@"S10 writeSilkHeader=%d", (int)b);
-    }
-
-    const short *p = (const short *)pcm.bytes;
-    NSInteger total = (NSInteger)(pcm.length / 2);
-    NSInteger frames = 0, firstLen = 0;
-    SEL wf = NSSelectorFromString(@"writeFrame:");
-    NSInteger cap = 3000;
-    for (NSInteger off = 0; off + per <= total && frames < cap; off += per) {
-        @autoreleasepool {
-            NSData *d = nil;
-            if ([codec respondsToSelector:enc]) {
-                d = ((id (*)(id, SEL, short *, unsigned long))[codec methodForSelector:enc])(codec, enc, (short *)(p + off), (unsigned long)per);
-            }
-            if (![d isKindOfClass:[NSData class]] || !d.length) {
-                if ([codec respondsToSelector:encOne]) {
-                    NSData *d2 = ((id (*)(id, SEL, void *, unsigned int, unsigned int))[codec methodForSelector:encOne])(codec, encOne, (void *)(p + off), (unsigned int)(per * 2), (unsigned int)per);
-                    if ([d2 isKindOfClass:[NSData class]] && d2.length) d = d2;
-                }
-            }
-            if (!d.length) {
-                if (frames == 0) SLLog(@"S11 第一帧就编不出来，停");
-                break;
-            }
-            if (frames == 0) {
-                firstLen = (NSInteger)d.length;
-                SLLog(@"S11 首帧 %ld 字节", (long)firstLen);
-            }
-            if ([silkFile respondsToSelector:wf]) ((BOOL (*)(id, SEL, id))[silkFile methodForSelector:wf])(silkFile, wf, d);
-            frames++;
+    id sf = nil;
+    @try {
+        SEL initS = NSSelectorFromString(@"initWithFilePath:usage:");
+        sf = [fileC alloc];
+        sf = ((id (*)(id, SEL, id, int))[sf methodForSelector:initS])(sf, initS, path, 0);
+        SLLCallSetUL(sf, setRate, (unsigned long)winnerRate, 2, nil);
+        SLLCallSetUL(sf, setPer, winnerPer, 2, nil);
+        SLLCallVoid(sf, NSSelectorFromString(@"openFile"), 2, nil);
+        SLLCallVoid(sf, NSSelectorFromString(@"writeSilkHeader"), 2, nil);
+        SEL wf = NSSelectorFromString(@"writeFrame:");
+        for (NSData *f in framesArr) {
+            @try { ((BOOL (*)(id, SEL, id))[sf methodForSelector:wf])(sf, wf, f); } @catch (NSException *e) { }
         }
-        if (frames % 100 == 0 && frames) SLLog(@"S12 进度 %ld/%ld", (long)frames, (long)(total / per));
-    }
-    SLLog(@"S13 循环结束 帧=%ld", (long)frames);
+    } @catch (NSException *e) { SLLog(@"silkFile 异常 %@", e.reason); }
 
     NSData *slk = [NSData dataWithContentsOfFile:path];
+    if (!slk.length) {
+        SLLog(@"silkFile 写出空文件，自己拼容器");
+        slk = SLSilkAssemble(framesArr);
+        [slk writeToFile:path atomically:YES];
+    }
     double dur = 0;
-    SEL gd = NSSelectorFromString(@"getDuration");
-    if ([silkFile respondsToSelector:gd]) dur = ((double (*)(id, SEL))[silkFile methodForSelector:gd])(silkFile, gd);
-    SLLog(@"S14 silk 帧=%ld 帧长=%ld 文件=%lu 字节 时长=%.2fs", (long)frames, (long)firstLen, (unsigned long)slk.length, dur);
+    @try {
+        SEL gd = NSSelectorFromString(@"getDurationInData:");
+        if ([fileC respondsToSelector:gd]) dur = ((double (*)(id, SEL, id))[fileC methodForSelector:gd])(fileC, gd, slk);
+    } @catch (NSException *e) { }
+    BOOL okSilk = NO;
+    @try {
+        SEL isS = NSSelectorFromString(@"isSilkInData:");
+        if ([fileC respondsToSelector:isS]) okSilk = ((BOOL (*)(id, SEL, id))[fileC methodForSelector:isS])(fileC, isS, slk);
+    } @catch (NSException *e) { }
+    SLLog(@"S14 silk 帧=%ld 文件=%lu 字节 QQ识别=%d 时长=%.2fs 理论=%.2fs",
+          (long)frames, (unsigned long)slk.length, (int)okSilk, dur, frames * (double)winnerPer / (double)winnerRate);
     if (outFrames) *outFrames = frames;
     return slk.length ? slk : nil;
 }
@@ -342,21 +465,28 @@ void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
 
 #pragma mark - 录音文件替换
 
-static BOOL gSwapped = NO;
-
-static void SLTTSSwap(id recorder) {
-    if (!gPendingSilk || gSwapped) return;
+static void SLTTSSwapWrite(id recorder) {
+    NSData *d = gPendingSilk;
+    if (!d.length) return;
     NSString *path = nil;
     @try { path = [recorder valueForKey:@"outputFilePath"]; } @catch (NSException *e) { path = nil; }
     if (![path isKindOfClass:[NSString class]] || !path.length) {
         @try { id f = [recorder valueForKey:@"silkFile"]; path = [f valueForKey:@"filePath"]; } @catch (NSException *e) { path = nil; }
     }
     if (![path isKindOfClass:[NSString class]] || !path.length) { SLLog(@"换文件失败：拿不到路径"); return; }
-    BOOL ok = [gPendingSilk writeToFile:path atomically:YES];
-    gSwapped = YES;
-    SLLog(@"已顶掉录音文件 %@ ok=%d 帧=%ld", path, ok, (long)gPendingFrames);
-    gPendingSilk = nil;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ gSwapped = NO; });
+    NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+    unsigned long long before = a ? [a fileSize] : 0;
+    BOOL ok = [d writeToFile:path atomically:YES];
+    SLLog(@"已顶掉录音文件 %@ 原=%llu 字节 写入=%lu 字节 ok=%d 帧=%ld",
+          path, before, (unsigned long)d.length, ok, (long)gPendingFrames);
+    // QQ 常在钩子之后继续写收尾帧，延迟再覆盖几次，确保发出去的是我们的 silk
+    for (NSNumber *tn in @[@0.15, @0.4, @0.9, @1.6]) {
+        double t = tn.doubleValue;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
+            NSData *dd = gPendingSilk;
+            if (dd.length) [dd writeToFile:path atomically:YES];
+        });
+    }
 }
 
 static void SLTTSInstall(const char *cls, const char *sel) {
@@ -367,8 +497,9 @@ static void SLTTSInstall(const char *cls, const char *sel) {
     if (!m) { SLLog(@"换文件：方法不存在 %s", sel); return; }
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^(id self_) {
-        @try { SLTTSSwap(self_); } @catch (NSException *e) { SLLog(@"换文件异常 %@", e.reason); }
+        // 必须先让原实现收完尾、把文件写完，我们再顶掉，否则我们的 silk 会被 QQ 自己覆盖回原声
         ((void (*)(id, SEL))orig)(self_, s);
+        @try { SLTTSSwapWrite(self_); } @catch (NSException *e) { SLLog(@"换文件异常 %@", e.reason); }
     }));
     SLLog(@"换文件已挂钩 %s %s", cls, sel);
 }
