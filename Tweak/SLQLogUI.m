@@ -112,7 +112,7 @@ void SLProbeRun(void);
             });
             break;
         }
-        case 1:
+        case 1: {
             [b setTitle:@"Dump中" forState:UIControlStateNormal];
             dispatch_async(dispatch_get_global_queue(0, 0), ^{
                 SLProbeRun();
@@ -120,6 +120,7 @@ void SLProbeRun(void);
                                dispatch_get_main_queue(), ^{ [self reload]; });
             });
             break;
+        }
         case 2:
             [SLLog clear];
             SLLogClearMem();
