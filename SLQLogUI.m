@@ -10,6 +10,7 @@ static __weak UIButton *gSLQBall = nil;
 
 void SLProbeRun(void);
 void SLQQSettingsOpen(void);
+void SLQShowLog(void);
 
 #pragma mark - 日志页
 

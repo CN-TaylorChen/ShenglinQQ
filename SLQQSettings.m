@@ -26,7 +26,7 @@ static UIColor *SLQQValue(void) { return [UIColor colorWithWhite:0.72 alpha:1.0]
 
 NSString *SLQQVer(void) {
 #ifdef SL_VERSION_STR
-    return @SL_VERSION_STR;
+    return SL_VERSION_STR;
 #else
     return @"?";
 #endif
