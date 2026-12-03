@@ -9,6 +9,7 @@ LIBRARY_NAME = ShenglinQQ
 
 ShenglinQQ_FILES = Tweak.x \
 	SLTTS.m \
+	SLQQSettings.m \
 	SLQLogUI.m \
 	SLProbe2.m \
 	Tweak/SLLog.m
