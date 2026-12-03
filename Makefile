@@ -7,15 +7,16 @@ include $(THEOS)/makefiles/common.mk
 
 LIBRARY_NAME = ShenglinQQ
 
-ShenglinQQ_FILES = Tweak/Tweak.x \
-	Tweak/SLLog.m \
-	Tweak/SLQLogUI.m \
-	SLProbe2.m
+ShenglinQQ_FILES = Tweak.x \
+	SLTTS.m \
+	SLQLogUI.m \
+	SLProbe2.m \
+	Tweak/SLLog.m
 
 SL_CONTROL_VERSION := $(shell sed -n 's/^Version: *//p' $(THEOS_PROJECT_DIR)/control | tr -d '\r\n')
 ShenglinQQ_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -I$(THEOS_PROJECT_DIR)/Tweak '-DSL_VERSION_STR=@"$(SL_CONTROL_VERSION)"'
 ShenglinQQ_LDFLAGS = -Xlinker -not_for_dyld_shared_cache
-ShenglinQQ_FRAMEWORKS = UIKit Foundation
+ShenglinQQ_FRAMEWORKS = UIKit Foundation AVFoundation
 ShenglinQQ_LIBRARIES = objc
 
 include $(THEOS_MAKE_PATH)/library.mk
