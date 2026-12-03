@@ -9,10 +9,11 @@ LIBRARY_NAME = ShenglinQQ
 
 ShenglinQQ_FILES = Tweak/Tweak.x \
 	Tweak/SLLog.m \
-	Tweak/SLQLogUI.m
+	Tweak/SLQLogUI.m \
+	Tweak/SLProbe2.m
 
 SL_CONTROL_VERSION := $(shell sed -n 's/^Version: *//p' $(THEOS_PROJECT_DIR)/control | tr -d '\r\n')
-ShenglinQQ_CFLAGS = -fobjc-arc '-DSL_VERSION_STR=@"$(SL_CONTROL_VERSION)"'
+ShenglinQQ_CFLAGS = -fobjc-arc -Wno-deprecated-declarations '-DSL_VERSION_STR=@"$(SL_CONTROL_VERSION)"'
 ShenglinQQ_LDFLAGS = -Xlinker -not_for_dyld_shared_cache
 ShenglinQQ_FRAMEWORKS = UIKit Foundation
 ShenglinQQ_LIBRARIES = objc
