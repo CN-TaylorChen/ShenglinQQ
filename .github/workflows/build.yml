@@ -1,0 +1,58 @@
+name: Build ShenglinQQ
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Theos
+        uses: Randomblock1/theos-action@v1
+        with:
+          theos-sdks: 'https://github.com/theos/sdks'
+          theos-sdks-branch: 'master'
+
+      - name: Build dylib
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: make
+
+      - name: Sign dylib (ldid)
+        env:
+          THEOS: ${{ github.workspace }}/theos
+        run: |
+          set -e
+          LDID=""
+          for c in "$THEOS/bin/ldid" "$THEOS/bin/ldid_macosx_arm64" "$THEOS/bin/ldid_macosx_x86_64" "$HOME/theos/bin/ldid"; do
+            if [ -x "$c" ]; then LDID="$c"; break; fi
+          done
+          if [ -z "$LDID" ] && command -v ldid >/dev/null 2>&1; then LDID="$(command -v ldid)"; fi
+          if [ -z "$LDID" ]; then brew install ldid || true; LDID="$(command -v ldid || true)"; fi
+          if [ -z "$LDID" ]; then echo "ldid not available, shipping unsigned dylib"; exit 0; fi
+          "$LDID" -S ShenglinQQ.dylib
+          codesign -dv ShenglinQQ.dylib 2>&1 | head -8 || true
+
+      - name: Package deb (rootless + rootful)
+        run: |
+          VER=$(grep '^Version:' control | awk '{print $2}' | tr -d '\r')
+          python3 make_deb.py --control control --dylib ShenglinQQ.dylib --plist ShenglinQQ.plist --dylib-name ShenglinQQ.dylib --rootless --out "ShenglinQQ-v${VER}.deb"
+          python3 make_deb.py --control control --dylib ShenglinQQ.dylib --plist ShenglinQQ.plist --dylib-name ShenglinQQ.dylib --out "ShenglinQQ-v${VER}-rootful.deb"
+
+      - name: Resolve artifact name
+        id: art
+        run: echo "name=ShenglinQQ-v$(grep '^Version:' control | awk '{print $2}' | tr -d '\r')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.art.outputs.name }}
+          path: |
+            ShenglinQQ.dylib
+            ShenglinQQ.plist
+            ShenglinQQ-v*.deb
