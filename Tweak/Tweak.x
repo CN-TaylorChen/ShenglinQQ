@@ -9,6 +9,7 @@
 
 #import "SLLog.h"
 #import "SLQLogUI.h"
+#import "SLProbe2.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
@@ -160,10 +161,11 @@ static void SLInstallChatProbe(void) {
 
 %ctor {
     @autoreleasepool {
-        SLLog(@"==== 声临·QQ版 v0.1.1 loading into %@ ====", [[NSBundle mainBundle] bundleIdentifier]);
+        SLLog(@"==== 声临·QQ版 v0.2.0 loading into %@ ====", [[NSBundle mainBundle] bundleIdentifier]);
         SLLog(@"QQ 日志路径 = %@", [SLLog filePath] ?: @"(不可写)");
         @try { SLInstallChatProbe(); } @catch (NSException *e) { SLLog(@"QQ 探针装配失败 %@", e); }
         @try { SLQInstall(); } @catch (NSException *e) { SLLog(@"QQ 球装配失败 %@", e); }
+        @try { SLProbe2Install(); } @catch (NSException *e) { SLLog(@"QQ 二段探针失败 %@", e); }
         // 兜底：万一没识别到聊天页，25 秒后也 dump 一次，保证日志里有东西
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(25 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ SLProbeRun(); });
