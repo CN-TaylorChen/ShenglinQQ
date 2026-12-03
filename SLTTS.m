@@ -214,64 +214,103 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
     Class fileC = NSClassFromString(@"QQSilkFile");
     if (!codecC || !fileC) { SLLog(@"找不到 QQSilkCodec/QQSilkFile"); return nil; }
 
+    SLLog(@"S0 codec alloc");
     id codec = [[codecC alloc] init];
-    // 顺序很重要：先把采样率/帧长/码率写进去，再 setEncodeParam 初始化解码器；
-    // 上一版是「先读帧长再 setEncodeParam」，帧长拿到 0 时会喂错样本数，编码器卡住等数据 → 主线程看起来死了
+    @try { SLLog(@"S1 codec init ok %@", codec); } @catch (NSException *e) { SLLog(@"S1 init 异常"); return nil; }
+
     SEL setRate = NSSelectorFromString(@"setSilkSampleRate:");
-    if ([codec respondsToSelector:setRate]) ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setRate])(codec, setRate, 24000UL);
-    SEL setPer = NSSelectorFromString(@"setSilkSamplesPerFrame:");
-    if ([codec respondsToSelector:setPer]) ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setPer])(codec, setPer, 480UL);
-    SEL setBit = NSSelectorFromString(@"setSilkBitRate:");
-    if ([codec respondsToSelector:setBit]) ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setBit])(codec, setBit, 24000UL);
-    NSInteger per = 480;
+    if ([codec respondsToSelector:setRate]) {
+        ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setRate])(codec, setRate, 24000UL);
+        SLLog(@"S2 rate=24000 ok");
+    } else SLLog(@"S2 没有 setSilkSampleRate:");
+
     SEL setParam = NSSelectorFromString(@"setEncodeParam");
-    if ([codec respondsToSelector:setParam]) { ((void (*)(id, SEL))[codec methodForSelector:setParam])(codec, setParam); }
+    if ([codec respondsToSelector:setParam]) {
+        ((void (*)(id, SEL))[codec methodForSelector:setParam])(codec, setParam);
+        SLLog(@"S3 setEncodeParam ok");
+    } else SLLog(@"S3 没有 setEncodeParam");
+
+    SEL allocBuf = NSSelectorFromString(@"allocEncodeBuffer");
+    if ([codec respondsToSelector:allocBuf]) {
+        BOOL b = ((BOOL (*)(id, SEL))[codec methodForSelector:allocBuf])(codec, allocBuf);
+        SLLog(@"S4 allocEncodeBuffer=%d", (int)b);
+    }
+
+    NSInteger per = 480;
     SEL getF = NSSelectorFromString(@"silkSamplesPerFrame");
     if ([codec respondsToSelector:getF]) {
         unsigned long v = ((unsigned long (*)(id, SEL))[codec methodForSelector:getF])(codec, getF);
-        SLLog(@"编码器帧长 = %lu", v);
+        SLLog(@"S5 codec 帧长默认=%lu", v);
         if (v >= 120 && v <= 1200) per = (NSInteger)v;
+    }
+    SEL setPer = NSSelectorFromString(@"setSilkSamplesPerFrame:");
+    if (per != 480 && [codec respondsToSelector:setPer]) {
+        ((void (*)(id, SEL, unsigned long))[codec methodForSelector:setPer])(codec, setPer, 480UL);
+        if ([codec respondsToSelector:setParam]) ((void (*)(id, SEL))[codec methodForSelector:setParam])(codec, setParam);
+        per = 480;
+        SLLog(@"S6 强制 480 后重新 setEncodeParam");
     }
 
     SEL enc = NSSelectorFromString(@"encode:withSamplesCount:");
-    if (![codec respondsToSelector:enc]) { SLLog(@"没有 encode:withSamplesCount:"); return nil; }
+    SEL encOne = NSSelectorFromString(@"encodeOneFrame:length:withSamplesCount:");
+    if (![codec respondsToSelector:enc] && ![codec respondsToSelector:encOne]) {
+        SLLog(@"S7 两种 encode 都没有"); return nil;
+    }
 
     NSString *path = SLTTSFile(@"tts.slk");
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
     SEL initS = NSSelectorFromString(@"initWithFilePath:usage:");
     id silkFile = [fileC alloc];
     silkFile = ((id (*)(id, SEL, id, int))[silkFile methodForSelector:initS])(silkFile, initS, path, 0);
+    SLLog(@"S8 silkFile init <%@>", NSStringFromClass(object_getClass(silkFile)));
     SEL openS = NSSelectorFromString(@"openFile");
-    if ([silkFile respondsToSelector:openS]) ((BOOL (*)(id, SEL))[silkFile methodForSelector:openS])(silkFile, openS);
+    if ([silkFile respondsToSelector:openS]) {
+        BOOL b = ((BOOL (*)(id, SEL))[silkFile methodForSelector:openS])(silkFile, openS);
+        SLLog(@"S9 openFile=%d", (int)b);
+    }
     SEL hdr = NSSelectorFromString(@"writeSilkHeader");
-    if ([silkFile respondsToSelector:hdr]) ((BOOL (*)(id, SEL))[silkFile methodForSelector:hdr])(silkFile, hdr);
+    if ([silkFile respondsToSelector:hdr]) {
+        BOOL b = ((BOOL (*)(id, SEL))[silkFile methodForSelector:hdr])(silkFile, hdr);
+        SLLog(@"S10 writeSilkHeader=%d", (int)b);
+    }
 
     const short *p = (const short *)pcm.bytes;
     NSInteger total = (NSInteger)(pcm.length / 2);
     NSInteger frames = 0, firstLen = 0;
     SEL wf = NSSelectorFromString(@"writeFrame:");
-    NSInteger cap = 3000;   // 60 秒上限，防止异常数据把循环拖死
+    NSInteger cap = 3000;
     for (NSInteger off = 0; off + per <= total && frames < cap; off += per) {
         @autoreleasepool {
-            NSData *d = ((id (*)(id, SEL, short *, unsigned long))[codec methodForSelector:enc])(codec, enc, (short *)(p + off), (unsigned long)per);
-            if (!d.length) { SLLog(@"第 %ld 帧编码返回空，停止", (long)frames); frames = -1; }
-            else {
-                if (frames == 0) firstLen = (NSInteger)d.length;
-                if ([silkFile respondsToSelector:wf]) ((BOOL (*)(id, SEL, id))[silkFile methodForSelector:wf])(silkFile, wf, d);
-                frames++;
+            NSData *d = nil;
+            if ([codec respondsToSelector:enc]) {
+                d = ((id (*)(id, SEL, short *, unsigned long))[codec methodForSelector:enc])(codec, enc, (short *)(p + off), (unsigned long)per);
             }
+            if (![d isKindOfClass:[NSData class]] || !d.length) {
+                if ([codec respondsToSelector:encOne]) {
+                    NSData *d2 = ((id (*)(id, SEL, void *, unsigned int, unsigned int))[codec methodForSelector:encOne])(codec, encOne, (void *)(p + off), (unsigned int)(per * 2), (unsigned int)per);
+                    if ([d2 isKindOfClass:[NSData class]] && d2.length) d = d2;
+                }
+            }
+            if (!d.length) {
+                if (frames == 0) SLLog(@"S11 第一帧就编不出来，停");
+                break;
+            }
+            if (frames == 0) {
+                firstLen = (NSInteger)d.length;
+                SLLog(@"S11 首帧 %ld 字节", (long)firstLen);
+            }
+            if ([silkFile respondsToSelector:wf]) ((BOOL (*)(id, SEL, id))[silkFile methodForSelector:wf])(silkFile, wf, d);
+            frames++;
         }
-        if (frames < 0) { frames = 0; break; }
-        if (frames % 100 == 0) SLLog(@"编码进度 %ld/%ld", (long)frames, (long)(total / per));
+        if (frames % 100 == 0 && frames) SLLog(@"S12 进度 %ld/%ld", (long)frames, (long)(total / per));
     }
-    SEL closeS = NSSelectorFromString(@"closeFile");
-    if ([silkFile respondsToSelector:closeS]) ((BOOL (*)(id, SEL))[silkFile methodForSelector:closeS])(silkFile, closeS);
+    SLLog(@"S13 循环结束 帧=%ld", (long)frames);
 
     NSData *slk = [NSData dataWithContentsOfFile:path];
     double dur = 0;
     SEL gd = NSSelectorFromString(@"getDuration");
     if ([silkFile respondsToSelector:gd]) dur = ((double (*)(id, SEL))[silkFile methodForSelector:gd])(silkFile, gd);
-    SLLog(@"silk 帧=%ld 帧长=%ld 文件=%lu 字节 时长=%.2fs", (long)frames, (long)firstLen, (unsigned long)slk.length, dur);
+    SLLog(@"S14 silk 帧=%ld 帧长=%ld 文件=%lu 字节 时长=%.2fs", (long)frames, (long)firstLen, (unsigned long)slk.length, dur);
     if (outFrames) *outFrames = frames;
     return slk.length ? slk : nil;
 }
@@ -282,6 +321,10 @@ void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
         // 解码 + 逐帧编码必须离开主线程：上一版在主线程里跑整段，面板直接卡死
         dispatch_async(dispatch_get_global_queue(0, 0), ^{
             @autoreleasepool {
+                SLLog(@"开始编码 silk");
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (!gPendingSilk) SLLog(@"警告：15 秒还没编完，卡在最后一条 S 日志那一步");
+                });
                 NSInteger frames = 0;
                 NSData *slk = SLTTSSilkFromMP3(SLTTSFile(@"tts_src.mp3"), &frames);
                 dispatch_async(dispatch_get_main_queue(), ^{
