@@ -147,6 +147,7 @@ static void SLInstallChatProbe(void) {
     method_setImplementation(m, imp_implementationWithBlock(^(id self_, BOOL animated) {
         ((void (*)(id, SEL, BOOL))orig)(self_, sel, animated);
         @try {
+            SLQAttachBall();
             NSString *cn = NSStringFromClass([self_ class]);
             if (gSLDumped) return;
             if ([cn rangeOfString:@"Chat" options:NSCaseInsensitiveSearch].location == NSNotFound &&
@@ -161,7 +162,7 @@ static void SLInstallChatProbe(void) {
 
 %ctor {
     @autoreleasepool {
-        SLLog(@"==== 声临·QQ版 v0.2.0 loading into %@ ====", [[NSBundle mainBundle] bundleIdentifier]);
+        SLLog(@"==== 声临·QQ版 v0.2.1 loading into %@ ====", [[NSBundle mainBundle] bundleIdentifier]);
         SLLog(@"QQ 日志路径 = %@", [SLLog filePath] ?: @"(不可写)");
         @try { SLInstallChatProbe(); } @catch (NSException *e) { SLLog(@"QQ 探针装配失败 %@", e); }
         @try { SLQInstall(); } @catch (NSException *e) { SLLog(@"QQ 球装配失败 %@", e); }

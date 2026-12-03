@@ -6,6 +6,7 @@
 
 static NSString *const kSLQBallCenterKey = @"SLQBallCenter";
 static const NSInteger kSLQBallTag = 0x5B1A01;
+static __weak UIButton *gSLQBall = nil;
 
 void SLProbeRun(void);
 
@@ -194,17 +195,40 @@ void SLProbeRun(void);
 
 #pragma mark - 挂载
 
+static UIWindow *SLQCurrentWindow(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    UIWindow *w = app.keyWindow;
+    if (!w) {
+        for (UIWindow *x in app.windows) { if (x.isKeyWindow) { w = x; break; } }
+    }
+    if (!w) {
+        for (UIWindow *x in app.windows) {
+            if (x.windowLevel == UIWindowLevelNormal && !x.hidden) { w = x; break; }
+        }
+    }
+    return w;
+}
+
 void SLQAttachBall(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIApplication *app = [UIApplication sharedApplication];
-        UIWindow *w = app.keyWindow;
+        UIWindow *w = SLQCurrentWindow();
         if (!w) {
             for (UIWindow *x in app.windows) {
                 if (x.windowLevel == UIWindowLevelNormal || x.isKeyWindow) { w = x; break; }
             }
         }
         if (!w) return;
-        if ([w viewWithTag:kSLQBallTag]) return;
+
+        // 已经在某个窗口里就不再动（拖动中也不能重置位置）
+        UIButton *existing = (UIButton *)gSLQBall;
+        if (existing) {
+            if (existing.superview) {
+                if (existing.superview != w) [w bringSubviewToFront:existing];
+                return;
+            }
+        }
+        if ([w viewWithTag:kSLQBallTag]) { gSLQBall = (UIButton *)[w viewWithTag:kSLQBallTag]; return; }
 
         CGFloat size = 46;
         CGPoint c = CGPointMake(w.bounds.size.width - 34, w.bounds.size.height * 0.55);
@@ -217,7 +241,8 @@ void SLQAttachBall(void) {
         ball.center = c;
         [w addSubview:ball];
         [w bringSubviewToFront:ball];
-        SLLog(@"QQ 球已挂载：window=%@ frame=%@", NSStringFromClass([w class]), NSStringFromCGRect(w.bounds));
+        gSLQBall = ball;
+        SLLog(@"QQ 球已挂载：window=%@ level=%.0f frame=%@", NSStringFromClass([w class]), w.windowLevel, NSStringFromCGRect(w.bounds));
     });
 }
 
@@ -240,4 +265,20 @@ void SLQInstall(void) {
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ SLQAttachBall(); });
+
+    // QQ 登录页和主界面不是同一个 window，球会跟着旧 window 一起消失。
+    // 这里每 2 秒检查一次：球不在任何窗口里就重新挂到当前 key window。
+    static dispatch_source_t ticker = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ticker = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(ticker, DISPATCH_TIME_NOW, (uint64_t)(2 * NSEC_PER_SEC), (uint64_t)(0.3 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(ticker, ^{
+            UIButton *b = (UIButton *)gSLQBall;
+            if (b && b.superview) return;
+            if ([[UIApplication sharedApplication].windows count] == 0) return;
+            SLQAttachBall();
+        });
+        dispatch_resume(ticker);
+    });
 }
