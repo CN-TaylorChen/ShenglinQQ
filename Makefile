@@ -12,7 +12,7 @@ ShenglinQQ_FILES = Tweak.x \
 	SLQQSettings.m \
 	SLQLogUI.m \
 	SLProbe2.m \
-	Tweak/SLLog.m
+	SLLog.m
 
 SL_CONTROL_VERSION := $(shell sed -n 's/^Version: *//p' $(THEOS_PROJECT_DIR)/control | tr -d '\r\n')
 ShenglinQQ_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -I$(THEOS_PROJECT_DIR)/Tweak '-DSL_VERSION_STR=@"$(SL_CONTROL_VERSION)"'
