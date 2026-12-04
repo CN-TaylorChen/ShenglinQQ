@@ -6,15 +6,23 @@ void SLLogFlushNow(void);
 #include <setjmp.h>
 #include <signal.h>
 
-// v0.3.1 —— 文字 → AI 语音 → silk → 顶掉 QQ 录音文件，让 QQ 自己发 PTT 气泡。
+// v0.4.0 —— 文字 → AI 语音 → silk → 顶掉 QQ 录音文件，让 QQ 自己发 PTT 气泡。
 // 不钩任何发送方法：QQ 的消息发送是运行期转发的，没有可安全挂钩的真实 IMP。
+//
+// 本轮三件事：
+//   1. 气泡时长对齐合成音：写完文件后把 recorder.recordTime 改成 silk 的真实时长；
+//   2. 发完即清空：第一次成功顶掉后立刻消费掉 pending，延迟补写用局部副本；
+//   3. 自动发送：程序化按住 QQPttRecordBtn（touchBegin → 等录音真正起来 → 按音频时长 → touchEnd）。
 
 static NSData *gPendingSilk = nil;
 static NSInteger gPendingFrames = 0;
+static double gPendingDuration = 0;
 static NSString *gPendingText = nil;
 static BOOL gBusy = NO;
 static AVAudioPlayer *gPlayer = nil;
 static NSMutableArray *gVoiceCache = nil;
+static CFAbsoluteTime gSLLastRecordAt = 0;      // openSilkFile: 触发时刻（录音真正开始）
+static NSInteger gSLSendCount = 0;
 
 #pragma mark - 配置存取
 
@@ -62,6 +70,13 @@ void SLTTSSetVoice(NSString *v) {
     [[NSUserDefaults standardUserDefaults] synchronize];
 }
 
+NSString *SLTTSVoiceName(void) { return SLTTSStr(@"AWECFishVoiceName"); }
+
+void SLTTSSetVoiceName(NSString *v) {
+    [[NSUserDefaults standardUserDefaults] setObject:(v ?: @"") forKey:@"AWECFishVoiceName"];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+}
+
 NSString *SLTTSModelValue(void) {
     NSString *m = SLTTSStr(@"AWECFishModel");
     return m.length ? m : @"s2.1-pro-free";
@@ -74,6 +89,16 @@ void SLTTSSetModel(NSString *m) {
 
 BOOL SLTTSHasPending(void) { return gPendingSilk.length > 0; }
 BOOL SLTTSBusy(void) { return gBusy; }
+double SLTTSPendingDuration(void) { return gPendingDuration; }
+NSString *SLTTSPendingText(void) { return gPendingText; }
+NSInteger SLTTSSendCount(void) { return gSLSendCount; }
+
+void SLTTSCancelPending(void) {
+    gPendingSilk = nil;
+    gPendingFrames = 0;
+    gPendingDuration = 0;
+    gPendingText = nil;
+}
 
 #pragma mark - 音色列表
 
@@ -287,7 +312,7 @@ static NSData *SLEncodeGuarded(id codec, SEL sel, BOOL oneFrame, short *p, NSInt
     return gSLEnc;
 }
 
-// 备用：按 silk v3 容器自己拼（0x02 + "#!SILK_V3" + 每帧[长度16LE][payload] + FFFF）
+// 按 silk v3 容器自己拼（0x02 + "#!SILK_V3" + 每帧[长度16LE][payload] + FFFF）
 static NSData *SLSilkAssemble(NSArray *frames) {
     NSMutableData *d = [NSMutableData data];
     unsigned char hdr[10] = {0x02, '#', '!', 'S', 'I', 'L', 'K', '_', 'V', '3'};
@@ -336,19 +361,15 @@ static id SLTryConfig(long rate, unsigned long per, NSData *pcm, BOOL withAgc,
     }
 
     stage = @"setEncodeParam";
-    SLLog(@"  即将 setEncodeParam");
-    SLLogFlushNow();
     if (!SLStep(c, NSSelectorFromString(@"setEncodeParam"), 0, 0, &sig)) {
         SLLog(@"  setEncodeParam 崩 sig=%ld", (long)sig); return nil;
     }
-    SLLog(@"  setEncodeParam ok");
 
     stage = @"allocEncodeBuffer";
     if (!SLStep(c, NSSelectorFromString(@"allocEncodeBuffer"), 0, 0, &sig)) {
         SLLog(@"  %@ 崩 sig=%ld", stage, (long)sig); return nil;
     }
 
-    stage = @"encode 首帧";
     NSInteger esig = 0;
     NSData *f = SLEncodeGuarded(c, NSSelectorFromString(@"encode:withSamplesCount:"), NO, (short *)pcm.bytes, (NSInteger)per, &esig);
     if (!f.length) {
@@ -364,7 +385,7 @@ static id SLTryConfig(long rate, unsigned long per, NSData *pcm, BOOL withAgc,
     return c;
 }
 
-static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
+static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames, double *outDuration) {
     Class codecC = NSClassFromString(@"QQSilkCodec");
     Class fileC = NSClassFromString(@"QQSilkFile");
     if (!codecC || !fileC) { SLLog(@"找不到 QQSilkCodec/QQSilkFile"); return nil; }
@@ -416,10 +437,11 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
             if (!d.length) { SLLog(@"编码在第 %ld 帧断掉 崩=%ld", (long)framesArr.count, (long)esig); crashAt = (long)framesArr.count; break; }
             [framesArr addObject:d];
         }
-        if (framesArr.count % 100 == 0) SLLog(@"进度 %ld 帧", (long)framesArr.count);
     }
     NSInteger frames = (NSInteger)framesArr.count;
-    SLLog(@"编码结束 帧=%ld 采样率=%ld 帧长=%lu 崩点=%ld", (long)frames, winnerRate, winnerPer, (long)crashAt);
+    double quantum = (double)winnerPer / (double)winnerRate;
+    double theoretical = frames * quantum;
+    SLLog(@"编码结束 帧=%ld 采样率=%ld 帧长=%lu 崩点=%ld 时长=%.2fs", (long)frames, winnerRate, winnerPer, (long)crashAt, theoretical);
     SLLogFlushNow();
 
     NSString *path = SLTTSFile(@"tts.slk");
@@ -462,9 +484,10 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
         if ([fileC respondsToSelector:isS]) okSilk = ((BOOL (*)(id, SEL, id))[fileC methodForSelector:isS])(fileC, isS, slk);
     } @catch (NSException *e) { }
     SLLog(@"S14 silk 帧=%ld 文件=%lu 字节 QQ识别=%d 时长=%.2fs 理论=%.2fs",
-          (long)frames, (unsigned long)slk.length, (int)okSilk, dur, frames * (double)winnerPer / (double)winnerRate);
+          (long)frames, (unsigned long)slk.length, (int)okSilk, dur, theoretical);
     SLLogFlushNow();
     if (outFrames) *outFrames = frames;
+    if (outDuration) *outDuration = dur > 0 ? dur : theoretical;
     return slk.length ? slk : nil;
 }
 
@@ -480,11 +503,13 @@ void SLTTSRunSilkSelfTest(void) {
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
         @autoreleasepool {
             NSInteger frames = 0;
-            NSData *slk = SLTTSSilkFromMP3(mp3, &frames);
+            double dur = 0;
+            NSData *slk = SLTTSSilkFromMP3(mp3, &frames, &dur);
             if (slk.length) {
                 gPendingSilk = slk;
                 gPendingFrames = frames;
-                SLLog(@"自测成功：已放入待发送（%ld 帧），可去长按录音键", (long)frames);
+                gPendingDuration = dur;
+                SLLog(@"自测成功：已放入待发送（%ld 帧，%.2f 秒）", (long)frames, dur);
             } else {
                 SLLog(@"自测失败：没能生成 silk");
             }
@@ -493,31 +518,32 @@ void SLTTSRunSilkSelfTest(void) {
     });
 }
 
+void SLTTSPrepareSendFromMP3(NSString *text, void (^done)(BOOL ok, NSString *err)) {
+    SLLog(@"准备发送：开始编码现有 mp3");
+    SLLogFlushNow();
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        @autoreleasepool {
+            NSInteger frames = 0;
+            double dur = 0;
+            NSData *slk = SLTTSSilkFromMP3(SLTTSFile(@"tts_src.mp3"), &frames, &dur);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!slk) { if (done) done(NO, @"silk 生成失败（看日志）"); return; }
+                gPendingSilk = slk;
+                gPendingFrames = frames;
+                gPendingDuration = dur;
+                gPendingText = text;
+                SLLog(@"就绪：%ld 帧 / %.2f 秒", (long)frames, dur);
+                SLLogFlushNow();
+                if (done) done(YES, nil);
+            });
+        }
+    });
+}
+
 void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
     SLTTSSynthesize(text, NO, ^(BOOL ok, NSString *err) {
         if (!ok) { if (done) done(NO, err); return; }
-        SLLog(@"准备发送：已拿到 mp3，开始编码 silk");
-        SLLogFlushNow();
-        // 解码 + 逐帧编码必须离开主线程：上一版在主线程里跑整段，面板直接卡死
-        dispatch_async(dispatch_get_global_queue(0, 0), ^{
-            @autoreleasepool {
-                SLLog(@"进入编码队列");
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (!gPendingSilk) SLLog(@"警告：15 秒还没编完，卡在最后一条 S 日志那一步");
-                });
-                NSInteger frames = 0;
-                NSData *slk = SLTTSSilkFromMP3(SLTTSFile(@"tts_src.mp3"), &frames);
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (!slk) { if (done) done(NO, @"silk 生成失败（看日志）"); return; }
-                    gPendingSilk = slk;
-                    gPendingFrames = frames;
-                    gPendingText = text;
-                    SLLog(@"就绪：长按 QQ 录音键 0.3 秒松手即发出");
-                    SLLogFlushNow();
-                    if (done) done(YES, nil);
-                });
-            }
-        });
+        SLTTSPrepareSendFromMP3(text, done);
     });
 }
 
@@ -525,11 +551,24 @@ void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
 
 static NSString *gSLCurPath = nil;
 
+// 气泡时长以 AI 合成音为准：QQ 用的是 recorder.recordTime，不是文件头里的时长。
+// 所以在顶掉文件的同时把 recordTime 改成 silk 的真实时长，气泡和音频就一致了。
+static void SLTTSSetRecordDuration(id recorder, double want) {
+    if (want <= 0 || !recorder) return;
+    @try {
+        id old = [recorder valueForKey:@"recordTime"];
+        [recorder setValue:@(want) forKey:@"recordTime"];
+        SLLog(@"时长校准：recordTime %@ → %.2fs", old, want);
+    } @catch (NSException *e) {
+        SLLog(@"时长校准失败 %@", e.reason);
+    }
+}
+
 static void SLTTSSwapWrite(id recorder) {
     NSData *d = gPendingSilk;
     SLLog(@"钩子进入 %@", NSStringFromClass([recorder class]));
     SLLogFlushNow();
-    if (!d.length) { SLLog(@"换文件跳过：没有已生成的 silk（先点生成并准备发送）"); return; }
+    if (!d.length) { SLLog(@"换文件跳过：没有已生成的 silk"); return; }
     NSString *path = nil;
     @try { path = [recorder valueForKey:@"outputFilePath"]; } @catch (NSException *e) { path = nil; }
     if (![path isKindOfClass:[NSString class]] || !path.length) {
@@ -539,18 +578,26 @@ static void SLTTSSwapWrite(id recorder) {
     if (![path isKindOfClass:[NSString class]] || !path.length) { SLLog(@"换文件失败：拿不到路径"); return; }
     NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
     unsigned long long before = a ? [a fileSize] : 0;
-    SLLog(@"目标路径 %@ 当前=%llu 字节", path, before);
+    double want = gPendingDuration;
+    long frames = (long)gPendingFrames;
+
+    SLTTSSetRecordDuration(recorder, want);
     BOOL ok = [d writeToFile:path atomically:YES];
-    SLLog(@"已顶掉录音文件 %@ 原=%llu 字节 写入=%lu 字节 ok=%d 帧=%ld",
-          path, before, (unsigned long)d.length, ok, (long)gPendingFrames);
+    SLLog(@"已顶掉录音文件 %@ 原=%llu 字节 写入=%lu 字节 ok=%d 帧=%ld 时长=%.2fs",
+          path, before, (unsigned long)d.length, ok, frames, want);
     SLLogFlushNow();
-    // QQ 常在钩子之后继续写收尾帧，延迟再覆盖几次，确保发出去的是我们的 silk
+    if (!ok) return;
+
+    gSLSendCount++;
+
+    // 发完即清空：马上消费掉 pending，后面补写用的是局部副本
+    NSData *snapshot = [d copy];
+    SLTTSCancelPending();
+
     for (NSNumber *tn in @[@0.15, @0.4, @0.9, @1.6]) {
         double t = tn.doubleValue;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
-            NSData *dd = gPendingSilk;
-            if (!dd.length) return;
-            BOOL w = [dd writeToFile:path atomically:YES];
+            BOOL w = [snapshot writeToFile:path atomically:YES];
             if (t >= 0.9) {
                 NSData *now = [NSData dataWithContentsOfFile:path];
                 unsigned char hdr[10] = {0x02, '#', '!', 'S', 'I', 'L', 'K', '_', 'V', '3'};
@@ -562,6 +609,115 @@ static void SLTTSSwapWrite(id recorder) {
     }
 }
 
+#pragma mark - 自动发送（程序化按住 QQPttRecordBtn）
+
+static UIView *SLFindClassIn(UIView *root, NSString *cls, NSInteger depth) {
+    if (!root || depth > 12) return nil;
+    if ([NSStringFromClass([root class]) isEqualToString:cls]) return root;
+    for (UIView *sub in root.subviews) {
+        UIView *r = SLFindClassIn(sub, cls, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
+static UIView *SLFindPttButtonLike(UIView *root) {
+    if (!root) return nil;
+    if ([NSStringFromClass([root class]) rangeOfString:@"PttRecordBtn"].location != NSNotFound) return root;
+    for (UIView *sub in root.subviews) {
+        UIView *r = SLFindPttButtonLike(sub);
+        if (r) return r;
+    }
+    return nil;
+}
+
+static UIView *SLFindPttButton(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    NSMutableArray<UIWindow *> *ws = [NSMutableArray array];
+    if (app.keyWindow) [ws addObject:app.keyWindow];
+    for (UIWindow *w in app.windows) if (w != app.keyWindow) [ws addObject:w];
+    for (UIWindow *w in ws) {
+        UIView *v = SLFindClassIn(w, @"QQPttRecordBtn", 0);
+        if (v) return v;
+    }
+    for (UIWindow *w in ws) {
+        UIView *v = SLFindPttButtonLike(w);
+        if (v) return v;
+    }
+    return nil;
+}
+
+void SLTTSSendNow(void (^done)(BOOL ok, NSString *msg)) {
+    if (!gPendingSilk.length) { if (done) done(NO, @"没有待发送语音"); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *btn = SLFindPttButton();
+        if (!btn) {
+            SLLog(@"自动发送：没找到 QQPttRecordBtn");
+            if (done) done(NO, @"没找到 QQ 录音按钮，长按录音键手动发");
+            return;
+        }
+        SEL tb = NSSelectorFromString(@"touchBegin");
+        SEL te = NSSelectorFromString(@"touchEnd");
+        if (![btn respondsToSelector:tb] || ![btn respondsToSelector:te]) {
+            SLLog(@"自动发送：按钮没有 touchBegin/touchEnd");
+            if (done) done(NO, @"录音按钮接口不对，长按录音键手动发");
+            return;
+        }
+        double dur = gPendingDuration > 0 ? gPendingDuration : 1.5;
+        double hold = MAX(1.25, dur + 0.05);
+        SLLog(@"自动发送：找到 %@，音频 %.2fs，按住 %.2fs", NSStringFromClass([btn class]), dur, hold);
+
+        CFAbsoluteTime begin = CFAbsoluteTimeGetCurrent();
+        NSInteger beforeCount = gSLSendCount;
+        gSLLastRecordAt = 0;
+        @try { ((void (*)(id, SEL))[btn methodForSelector:tb])(btn, tb); }
+        @catch (NSException *e) { SLLog(@"touchBegin 异常 %@", e.reason); }
+
+        __block NSInteger ticks = 0;
+        __block BOOL stopped = NO;
+        NSTimer *watch = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *tt) {
+            ticks++;
+            if (stopped) { [tt invalidate]; return; }
+            if (gSLLastRecordAt >= begin) {
+                [tt invalidate];
+                stopped = YES;
+                SLLog(@"自动发送：录音已启动，%.2fs 后松手", hold);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(hold * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    @try { ((void (*)(id, SEL))[btn methodForSelector:te])(btn, te); }
+                    @catch (NSException *e) { SLLog(@"touchEnd 异常 %@", e.reason); }
+                    SLLog(@"自动发送：已松手，等 QQ 自己把气泡发出去");
+                    SLLogFlushNow();
+                    // 2.2 秒后看替换钩子有没有再次跑：跑过说明 QQ 真的发出去了
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (gSLSendCount > beforeCount) {
+                            if (done) done(YES, [NSString stringWithFormat:@"已发出（%.1f 秒）", dur]);
+                        } else {
+                            SLLog(@"自动发送：2.2s 内没有顶文件，判断 QQ 取消了这次录音");
+                            if (done) done(NO, @"QQ 取消了这次录音，请长按录音键手动发");
+                        }
+                    });
+                });
+                return;
+            }
+            if (ticks > 30) {
+                [tt invalidate];
+                stopped = YES;
+                @try { ((void (*)(id, SEL))[btn methodForSelector:te])(btn, te); }
+                @catch (NSException *e) { }
+                SLLog(@"自动发送：3 秒没等到录音启动，回退手动");
+                if (done) done(NO, @"自动录音没起来，请长按录音键 0.3 秒手动发");
+            }
+        }];
+        if (!watch) {
+            @try { ((void (*)(id, SEL))[btn methodForSelector:te])(btn, te); }
+            @catch (NSException *e) { }
+            if (done) done(NO, @"计时器建不起来");
+        }
+    });
+}
+
+#pragma mark - 挂钩
+
 static void SLTTSInstall(const char *cls, const char *sel) {
     Class c = objc_getClass(cls);
     if (!c) { SLLog(@"换文件：类不存在 %s", cls); return; }
@@ -570,7 +726,6 @@ static void SLTTSInstall(const char *cls, const char *sel) {
     if (!m) { SLLog(@"换文件：方法不存在 %s", sel); return; }
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^(id self_) {
-        // 必须先让原实现收完尾、把文件写完，我们再顶掉，否则我们的 silk 会被 QQ 自己覆盖回原声
         ((void (*)(id, SEL))orig)(self_, s);
         @try { SLTTSSwapWrite(self_); } @catch (NSException *e) { SLLog(@"换文件异常 %@", e.reason); }
     }));
@@ -585,11 +740,10 @@ static void SLTTSInstallArg1(const char *cls, const char *sel) {
     if (!m) { SLLog(@"参数钩子：方法不存在 %s", sel); return; }
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^(id self_, id arg) {
-        SLLog(@"%s %s 参数=%@", cls, sel, arg);
-        if ([arg isKindOfClass:[NSString class]] && [(NSString *)arg length]) gSLCurPath = [(NSString *)arg copy];
-        NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:([arg isKindOfClass:[NSString class]] ? arg : @"") error:nil];
-        SLLog(@"  该文件当前=%llu 字节", a ? [a fileSize] : 0ULL);
-        SLLogFlushNow();
+        if ([arg isKindOfClass:[NSString class]] && [(NSString *)arg length]) {
+            gSLCurPath = [(NSString *)arg copy];
+            gSLLastRecordAt = CFAbsoluteTimeGetCurrent();
+        }
         ((void (*)(id, SEL, id))orig)(self_, s, arg);
     }));
     SLLog(@"参数钩子已挂 %s %s", cls, sel);
@@ -601,9 +755,9 @@ void SLTTSInstallHooks(void) {
         SLTTSInstall("QQSilkRecorder", "stop");
         SLTTSInstallArg1("QQSilkRecorder", "openSilkFile:");
         SLTTSInstallArg1("QQSilkRecorder", "reOpenSilkFile:");
-        SLLog(@"声临 TTS 就绪 key=%@ voice=%@ model=%@",
+        SLLog(@"声临 TTS 就绪 key=%@ voice=%@ model=%@ pending=%d",
               SLTTSKeyValue().length ? @"有" : @"无",
               SLTTSVoiceValue().length ? @"有" : @"无",
-              SLTTSModelValue());
+              SLTTSModelValue(), (int)SLTTSHasPending());
     });
 }

@@ -1,8 +1,8 @@
 Package: com.taylorchen.shenglinqq
 Name: 声临·QQ版 (ShenglinQQ)
-Version: 0.3.8
+Version: 0.4.0
 Architecture: iphoneos-arm64
-Description: QQ 聊天口令文字转 AI 语音（#tts 口令 + 试听），悬浮球与设置页沿用声临系列。
+Description: QQ 聊天框输入 #tts 文字 → 合成 → 试听窗确认 → 自动发出 AI 语音气泡（时长按合成音频对齐）。UI 与快手版一致。
 Maintainer: CN-TaylorChen
 Author: CN-TaylorChen
 Section: Tweaks
