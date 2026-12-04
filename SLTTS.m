@@ -525,6 +525,8 @@ void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
 
 static void SLTTSSwapWrite(id recorder) {
     NSData *d = gPendingSilk;
+    SLLog(@"钩子进入 %@", NSStringFromClass([recorder class]));
+    SLLogFlushNow();
     if (!d.length) { SLLog(@"换文件跳过：没有已生成的 silk（先点生成并准备发送）"); return; }
     NSString *path = nil;
     @try { path = [recorder valueForKey:@"outputFilePath"]; } @catch (NSException *e) { path = nil; }
@@ -534,6 +536,7 @@ static void SLTTSSwapWrite(id recorder) {
     if (![path isKindOfClass:[NSString class]] || !path.length) { SLLog(@"换文件失败：拿不到路径"); return; }
     NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
     unsigned long long before = a ? [a fileSize] : 0;
+    SLLog(@"目标路径 %@ 当前=%llu 字节", path, before);
     BOOL ok = [d writeToFile:path atomically:YES];
     SLLog(@"已顶掉录音文件 %@ 原=%llu 字节 写入=%lu 字节 ok=%d 帧=%ld",
           path, before, (unsigned long)d.length, ok, (long)gPendingFrames);
@@ -543,7 +546,15 @@ static void SLTTSSwapWrite(id recorder) {
         double t = tn.doubleValue;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_global_queue(0, 0), ^{
             NSData *dd = gPendingSilk;
-            if (dd.length) [dd writeToFile:path atomically:YES];
+            if (!dd.length) return;
+            BOOL w = [dd writeToFile:path atomically:YES];
+            if (t >= 0.9) {
+                NSData *now = [NSData dataWithContentsOfFile:path];
+                unsigned char hdr[10] = {0x02, '#', '!', 'S', 'I', 'L', 'K', '_', 'V', '3'};
+                BOOL isOurs = now.length >= 10 && memcmp(now.bytes, hdr, 10) == 0;
+                SLLog(@"复核 %.1fs 后 写入=%d 大小=%lu 是silk头=%d", t, (int)w, (unsigned long)now.length, (int)isOurs);
+                SLLogFlushNow();
+            }
         });
     }
 }
@@ -563,10 +574,29 @@ static void SLTTSInstall(const char *cls, const char *sel) {
     SLLog(@"换文件已挂钩 %s %s", cls, sel);
 }
 
+static void SLTTSInstallArg1(const char *cls, const char *sel) {
+    Class c = objc_getClass(cls);
+    if (!c) { SLLog(@"参数钩子：类不存在 %s", cls); return; }
+    SEL s = sel_getUid(sel);
+    Method m = class_getInstanceMethod(c, s);
+    if (!m) { SLLog(@"参数钩子：方法不存在 %s", sel); return; }
+    IMP orig = method_getImplementation(m);
+    method_setImplementation(m, imp_implementationWithBlock(^(id self_, id arg) {
+        SLLog(@"%s %s 参数=%@", cls, sel, arg);
+        NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:([arg isKindOfClass:[NSString class]] ? arg : @"") error:nil];
+        SLLog(@"  该文件当前=%llu 字节", a ? [a fileSize] : 0ULL);
+        SLLogFlushNow();
+        ((void (*)(id, SEL, id))orig)(self_, s, arg);
+    }));
+    SLLog(@"参数钩子已挂 %s %s", cls, sel);
+}
+
 void SLTTSInstallHooks(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         SLTTSInstall("QQSilkRecorder", "onRecordStop");
         SLTTSInstall("QQSilkRecorder", "stop");
+        SLTTSInstallArg1("QQSilkRecorder", "openSilkFile:");
+        SLTTSInstallArg1("QQSilkRecorder", "reOpenSilkFile:");
         SLLog(@"声临 TTS 就绪 key=%@ voice=%@ model=%@",
               SLTTSKeyValue().length ? @"有" : @"无",
               SLTTSVoiceValue().length ? @"有" : @"无",
