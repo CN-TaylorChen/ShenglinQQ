@@ -523,6 +523,8 @@ void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
 
 #pragma mark - 录音文件替换
 
+static NSString *gSLCurPath = nil;
+
 static void SLTTSSwapWrite(id recorder) {
     NSData *d = gPendingSilk;
     SLLog(@"钩子进入 %@", NSStringFromClass([recorder class]));
@@ -533,6 +535,7 @@ static void SLTTSSwapWrite(id recorder) {
     if (![path isKindOfClass:[NSString class]] || !path.length) {
         @try { id f = [recorder valueForKey:@"silkFile"]; path = [f valueForKey:@"filePath"]; } @catch (NSException *e) { path = nil; }
     }
+    if (![path isKindOfClass:[NSString class]] || !path.length) path = gSLCurPath;
     if (![path isKindOfClass:[NSString class]] || !path.length) { SLLog(@"换文件失败：拿不到路径"); return; }
     NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
     unsigned long long before = a ? [a fileSize] : 0;
@@ -583,6 +586,7 @@ static void SLTTSInstallArg1(const char *cls, const char *sel) {
     IMP orig = method_getImplementation(m);
     method_setImplementation(m, imp_implementationWithBlock(^(id self_, id arg) {
         SLLog(@"%s %s 参数=%@", cls, sel, arg);
+        if ([arg isKindOfClass:[NSString class]] && [(NSString *)arg length]) gSLCurPath = [(NSString *)arg copy];
         NSDictionary *a = [[NSFileManager defaultManager] attributesOfItemAtPath:([arg isKindOfClass:[NSString class]] ? arg : @"") error:nil];
         SLLog(@"  该文件当前=%llu 字节", a ? [a fileSize] : 0ULL);
         SLLogFlushNow();
