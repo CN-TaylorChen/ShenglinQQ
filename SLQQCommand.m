@@ -10,6 +10,8 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
+void SLLogFlushNow(void);
+
 NSString *SLQQCommandWord(void);
 void SLQQSetCommandWord(NSString *v);
 BOOL SLQQCommandEnabled(void);
