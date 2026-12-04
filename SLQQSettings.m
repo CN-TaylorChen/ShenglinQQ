@@ -15,6 +15,7 @@ void SLTTSFetchVoices(void (^done)(NSArray *items, NSString *err));
 NSArray *SLTTSVoiceCache(void);
 void SLTTSSynthesize(NSString *text, BOOL play, void (^done)(BOOL ok, NSString *err));
 void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err));
+void SLTTSRunSilkSelfTest(void);
 BOOL SLTTSHasPending(void);
 BOOL SLTTSBusy(void);
 NSString *SLTTSFile(NSString *name);
@@ -288,7 +289,7 @@ static UIViewController *SLQQTop(void) {
     switch (sec) {
         case 0: return 2;
         case 1: return 1;
-        case 2: return 2;
+        case 2: return 3;
         default: return 3;
     }
 }
@@ -306,9 +307,13 @@ static UIViewController *SLQQTop(void) {
     }
     if (ip.section == 2 && ip.row == 0) return SLQQCell(@"合成并试听", @"", YES);
     if (ip.section == 2 && ip.row == 1) {
-        UITableViewCell *c = SLQQCell(@"生成并准备发送", SLTTSHasPending() ? @"已就绪" : @"", YES);
+        UITableViewCell *c = SLQQCell(@"● 生成并准备发送", SLTTSHasPending() ? @"已就绪" : @"", YES);
+        c.textLabel.textColor = [UIColor colorWithRed:0.35 green:0.85 blue:0.5 alpha:1];
         c.detailTextLabel.textColor = [UIColor colorWithRed:0.35 green:0.85 blue:0.5 alpha:1];
         return c;
+    }
+    if (ip.section == 2 && ip.row == 2) {
+        return SLQQCell(@"自测：mp3 → silk", SLTTSHasPending() ? @"待发送" : @"看日志", YES);
     }
     if (ip.section == 3 && ip.row == 0) return SLQQCell(@"查看日志", @"", YES);
     if (ip.section == 3 && ip.row == 1) return SLQQCell(@"版本", SLQQVer(), NO);
@@ -344,6 +349,7 @@ static UIViewController *SLQQTop(void) {
         [self.navigationController pushViewController:vc animated:YES];
         return;
     }
+    if (ip.section == 2 && ip.row == 2) { SLTTSRunSilkSelfTest(); return; }
     if (ip.section == 2) {
         SLQQTextVC *vc = [[SLQQTextVC alloc] init];
         vc.sendMode = (ip.row == 1);

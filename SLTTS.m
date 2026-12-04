@@ -1,4 +1,5 @@
 #import "SLLog.h"
+void SLLogFlushNow(void);
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -109,7 +110,14 @@ NSArray *SLTTSVoiceCache(void) { return gVoiceCache; }
 #pragma mark - Fish 合成
 
 void SLTTSSynthesize(NSString *text, BOOL play, void (^done)(BOOL ok, NSString *err)) {
-    if (gBusy) { if (done) done(NO, @"上一次还在合成"); return; }
+    SLLog(@"TTS 路径=%@", play ? @"试听" : @"准备发送");
+    SLLogFlushNow();
+    if (gBusy) {
+        SLLog(@"TTS 被 busy 拦住（上一次还在合成）");
+        SLLogFlushNow();
+        if (done) done(NO, @"上一次还在合成");
+        return;
+    }
     NSString *key = SLTTSKeyValue();
     NSString *ref = SLTTSVoiceValue();
     if (!key.length) { if (done) done(NO, @"先填 Fish API Key"); return; }
@@ -432,19 +440,48 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
         SEL isS = NSSelectorFromString(@"isSilkInData:");
         if ([fileC respondsToSelector:isS]) okSilk = ((BOOL (*)(id, SEL, id))[fileC methodForSelector:isS])(fileC, isS, slk);
     } @catch (NSException *e) { }
+    SLLogFlushNow();
     SLLog(@"S14 silk 帧=%ld 文件=%lu 字节 QQ识别=%d 时长=%.2fs 理论=%.2fs",
           (long)frames, (unsigned long)slk.length, (int)okSilk, dur, frames * (double)winnerPer / (double)winnerRate);
+    SLLogFlushNow();
     if (outFrames) *outFrames = frames;
     return slk.length ? slk : nil;
+}
+
+void SLTTSRunSilkSelfTest(void) {
+    NSString *mp3 = SLTTSFile(@"tts_src.mp3");
+    if (![[NSFileManager defaultManager] fileExistsAtPath:mp3]) {
+        SLLog(@"自测：还没有 tts_src.mp3，先合成一次");
+        SLLogFlushNow();
+        return;
+    }
+    SLLog(@"自测开始（用现有 mp3 跑编码）");
+    SLLogFlushNow();
+    dispatch_async(dispatch_get_global_queue(0, 0), ^{
+        @autoreleasepool {
+            NSInteger frames = 0;
+            NSData *slk = SLTTSSilkFromMP3(mp3, &frames);
+            if (slk.length) {
+                gPendingSilk = slk;
+                gPendingFrames = frames;
+                SLLog(@"自测成功：已放入待发送（%ld 帧），可去长按录音键", (long)frames);
+            } else {
+                SLLog(@"自测失败：没能生成 silk");
+            }
+            SLLogFlushNow();
+        }
+    });
 }
 
 void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
     SLTTSSynthesize(text, NO, ^(BOOL ok, NSString *err) {
         if (!ok) { if (done) done(NO, err); return; }
+        SLLog(@"准备发送：已拿到 mp3，开始编码 silk");
+        SLLogFlushNow();
         // 解码 + 逐帧编码必须离开主线程：上一版在主线程里跑整段，面板直接卡死
         dispatch_async(dispatch_get_global_queue(0, 0), ^{
             @autoreleasepool {
-                SLLog(@"开始编码 silk");
+                SLLog(@"进入编码队列");
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     if (!gPendingSilk) SLLog(@"警告：15 秒还没编完，卡在最后一条 S 日志那一步");
                 });
@@ -456,6 +493,7 @@ void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
                     gPendingFrames = frames;
                     gPendingText = text;
                     SLLog(@"就绪：长按 QQ 录音键 0.3 秒松手即发出");
+                    SLLogFlushNow();
                     if (done) done(YES, nil);
                 });
             }
@@ -467,7 +505,7 @@ void SLTTSPrepareSend(NSString *text, void (^done)(BOOL ok, NSString *err)) {
 
 static void SLTTSSwapWrite(id recorder) {
     NSData *d = gPendingSilk;
-    if (!d.length) return;
+    if (!d.length) { SLLog(@"换文件跳过：没有已生成的 silk（先点生成并准备发送）"); return; }
     NSString *path = nil;
     @try { path = [recorder valueForKey:@"outputFilePath"]; } @catch (NSException *e) { path = nil; }
     if (![path isKindOfClass:[NSString class]] || !path.length) {
@@ -479,6 +517,7 @@ static void SLTTSSwapWrite(id recorder) {
     BOOL ok = [d writeToFile:path atomically:YES];
     SLLog(@"已顶掉录音文件 %@ 原=%llu 字节 写入=%lu 字节 ok=%d 帧=%ld",
           path, before, (unsigned long)d.length, ok, (long)gPendingFrames);
+    SLLogFlushNow();
     // QQ 常在钩子之后继续写收尾帧，延迟再覆盖几次，确保发出去的是我们的 silk
     for (NSNumber *tn in @[@0.15, @0.4, @0.9, @1.6]) {
         double t = tn.doubleValue;
