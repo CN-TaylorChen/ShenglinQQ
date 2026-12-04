@@ -11,6 +11,7 @@ void SLTTSPrepareSendFromMP3(NSString *text, void (^done)(BOOL ok, NSString *err
 void SLTTSSendNow(void (^done)(BOOL ok, NSString *msg));
 NSString *SLTTSFile(NSString *name);
 void SLTTSCancelPending(void);
+void SLQQClearDetectedInput(void);
 
 static NSString *SLQTimeText(double t) {
     if (t < 0 || !isfinite(t)) t = 0;
