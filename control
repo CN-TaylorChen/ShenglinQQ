@@ -1,6 +1,6 @@
 Package: com.taylorchen.shenglinqq
 Name: 声临·QQ版 (ShenglinQQ)
-Version: 0.3.4
+Version: 0.3.5
 Architecture: iphoneos-arm64
 Description: QQ 聊天口令文字转 AI 语音（#tts 口令 + 试听），悬浮球与设置页沿用声临系列。
 Maintainer: CN-TaylorChen
