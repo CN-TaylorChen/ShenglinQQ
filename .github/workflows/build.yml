@@ -12,9 +12,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Fetch sources
+      - name: Extract sources
         run: |
-          curl -fL "https://aka.doubaocdn.com/s/NKCRat4rI6" -o src.tgz
           tar xzf src.tgz
           ls *.m | wc -l
           grep '^Version:' control
