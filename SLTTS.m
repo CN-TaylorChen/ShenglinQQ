@@ -3,6 +3,8 @@ void SLLogFlushNow(void);
 #import <AVFoundation/AVFoundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#include <setjmp.h>
+#include <signal.h>
 
 // v0.3.1 —— 文字 → AI 语音 → silk → 顶掉 QQ 录音文件，让 QQ 自己发 PTT 气泡。
 // 不钩任何发送方法：QQ 的消息发送是运行期转发的，没有可安全挂钩的真实 IMP。
@@ -219,45 +221,46 @@ static NSData *SLDecodePCM(NSString *mp3, NSInteger rate) {
     return pcm.length ? pcm : nil;
 }
 
-// 所有 codec 调用都放到临时线程上跑，超时即判定“卡住”，面板绝不被拖死
-static BOOL SLLCallSetUL(id obj, SEL sel, unsigned long v, double timeout, NSInteger *stuck) {
-    if (![obj respondsToSelector:sel]) return NO;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block BOOL ok = NO;
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        @autoreleasepool {
-            @try {
-                ((void (*)(id, SEL, unsigned long))[obj methodForSelector:sel])(obj, sel, v);
-                ok = YES;
-            } @catch (NSException *e) { }
-        }
-        dispatch_semaphore_signal(sem);
-    });
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
-        if (stuck) *stuck = 1;
-        return NO;
+// ---------- 崩溃护栏：任何一步崩了只记日志，不让 QQ 直接死 ----------
+static sigjmp_buf gSLJmp;
+static volatile int gSLGuard = 0;
+static volatile int gSLSig = 0;
+static NSData *gSLEnc = nil;
+
+static void SLSignalTrap(int sig) {
+    if (gSLGuard) {
+        gSLGuard = 0;
+        gSLSig = sig;
+        siglongjmp(gSLJmp, 1);
     }
-    return ok;
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
-static BOOL SLLCallVoid(id obj, SEL sel, double timeout, NSInteger *stuck) {
-    if (![obj respondsToSelector:sel]) return NO;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block BOOL ok = NO;
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        @autoreleasepool {
-            @try {
-                ((void (*)(id, SEL))[obj methodForSelector:sel])(obj, sel);
-                ok = YES;
-            } @catch (NSException *e) { }
-        }
-        dispatch_semaphore_signal(sem);
+static void SLInstallTrap(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        int sigs[5] = {SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE};
+        for (int i = 0; i < 5; i++) signal(sigs[i], SLSignalTrap);
     });
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
-        if (stuck) *stuck = 1;
-        return NO;
+}
+
+// kind: 0=无参, 1=unsigned long, 2=BOOL
+static BOOL SLStep(id obj, SEL sel, int kind, unsigned long v, NSInteger *sigOut) {
+    if (!obj || ![obj respondsToSelector:sel]) return NO;
+    SLInstallTrap();
+    if (sigsetjmp(gSLJmp, 1) == 0) {
+        gSLGuard = 1;
+        IMP imp = [obj methodForSelector:sel];
+        if (kind == 0) ((void (*)(id, SEL))imp)(obj, sel);
+        else if (kind == 1) ((void (*)(id, SEL, unsigned long))imp)(obj, sel, v);
+        else if (kind == 2) ((void (*)(id, SEL, BOOL))imp)(obj, sel, (BOOL)(v != 0));
+        else ((void (*)(id, SEL, id))imp)(obj, sel, (__bridge id)(void *)(uintptr_t)v);
+        gSLGuard = 0;
+        return YES;
     }
-    return ok;
+    if (sigOut) *sigOut = gSLSig;
+    return NO;
 }
 
 static NSData *SLEncodeOne(id codec, SEL sel, BOOL oneFrame, short *p, NSInteger per) {
@@ -273,18 +276,15 @@ static NSData *SLEncodeOne(id codec, SEL sel, BOOL oneFrame, short *p, NSInteger
     return nil;
 }
 
-static NSData *SLEncodeOneTimed(id codec, SEL sel, BOOL oneFrame, short *p, NSInteger per, double timeout, NSInteger *stuck) {
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block NSData *res = nil;
-    dispatch_async(dispatch_get_global_queue(0, 0), ^{
-        @autoreleasepool { res = SLEncodeOne(codec, sel, oneFrame, p, per); }
-        dispatch_semaphore_signal(sem);
-    });
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0) {
-        if (stuck) *stuck = 1;
-        return nil;
-    }
-    return res;
+static NSData *SLEncodeGuarded(id codec, SEL sel, BOOL oneFrame, short *p, NSInteger per, NSInteger *sigOut) {
+    SLInstallTrap();
+    gSLEnc = nil;
+    if (sigsetjmp(gSLJmp, 1) == 0) {
+        gSLGuard = 1;
+        gSLEnc = SLEncodeOne(codec, sel, oneFrame, p, per);
+        gSLGuard = 0;
+    } else if (sigOut) *sigOut = gSLSig;
+    return gSLEnc;
 }
 
 // 备用：按 silk v3 容器自己拼（0x02 + "#!SILK_V3" + 每帧[长度16LE][payload] + FFFF）
@@ -302,24 +302,80 @@ static NSData *SLSilkAssemble(NSArray *frames) {
     return d;
 }
 
+// 一组参数：设置 → AGC/NSX → setEncodeParam → allocEncodeBuffer → 编首帧
+static id SLTryConfig(long rate, unsigned long per, NSData *pcm, BOOL withAgc,
+                      NSData **firstOut, SEL *selOut, BOOL *oneOut) {
+    Class codecC = NSClassFromString(@"QQSilkCodec");
+    if (!codecC) return nil;
+    NSInteger sig = 0;
+    NSString *stage = @"codec init";
+    SLLog(@"配置 %ld/帧%lu AGC%d → %@", rate, per, (int)withAgc, stage);
+    id c = [[codecC alloc] init];
+
+    stage = @"setSilkSampleRate";
+    if (!SLStep(c, NSSelectorFromString(@"setSilkSampleRate:"), 1, (unsigned long)rate, &sig)) {
+        SLLog(@"  %@ 崩/无 sig=%ld", stage, (long)sig); return nil;
+    }
+    stage = @"setSilkSamplesPerFrame";
+    if (!SLStep(c, NSSelectorFromString(@"setSilkSamplesPerFrame:"), 1, per, &sig)) {
+        SLLog(@"  %@ 崩/无 sig=%ld", stage, (long)sig); return nil;
+    }
+    stage = @"setSilkBitRate";
+    SLStep(c, NSSelectorFromString(@"setSilkBitRate:"), 1, 25000UL, &sig);
+    stage = @"setSilkDurationPreFrame";
+    SLStep(c, NSSelectorFromString(@"setSilkDurationPreFrame:"), 1, 20UL, &sig);
+
+    if (withAgc) {
+        stage = @"initAgc";
+        if (!SLStep(c, NSSelectorFromString(@"initAgc"), 0, 0, &sig)) { SLLog(@"  %@ 崩/无 sig=%ld", stage, (long)sig); return nil; }
+        stage = @"initNsx";
+        if (!SLStep(c, NSSelectorFromString(@"initNsx"), 0, 0, &sig)) { SLLog(@"  %@ 崩/无 sig=%ld", stage, (long)sig); return nil; }
+    } else {
+        SLStep(c, NSSelectorFromString(@"setEncodeEnableAgc:"), 2, 0, &sig);
+        SLStep(c, NSSelectorFromString(@"setEncodeEnableNsx:"), 2, 0, &sig);
+    }
+
+    stage = @"setEncodeParam";
+    SLLog(@"  即将 setEncodeParam");
+    SLLogFlushNow();
+    if (!SLStep(c, NSSelectorFromString(@"setEncodeParam"), 0, 0, &sig)) {
+        SLLog(@"  setEncodeParam 崩 sig=%ld", (long)sig); return nil;
+    }
+    SLLog(@"  setEncodeParam ok");
+
+    stage = @"allocEncodeBuffer";
+    if (!SLStep(c, NSSelectorFromString(@"allocEncodeBuffer"), 0, 0, &sig)) {
+        SLLog(@"  %@ 崩 sig=%ld", stage, (long)sig); return nil;
+    }
+
+    stage = @"encode 首帧";
+    NSInteger esig = 0;
+    NSData *f = SLEncodeGuarded(c, NSSelectorFromString(@"encode:withSamplesCount:"), NO, (short *)pcm.bytes, (NSInteger)per, &esig);
+    if (!f.length) {
+        SLLog(@"  encode:withSamplesCount: 空 崩=%ld", (long)esig);
+        SEL one = NSSelectorFromString(@"encodeOneFrame:length:withSamplesCount:");
+        NSInteger s2 = 0;
+        f = SLEncodeGuarded(c, one, YES, (short *)pcm.bytes, (NSInteger)per, &s2);
+        if (f.length && selOut) { *selOut = one; if (oneOut) *oneOut = YES; }
+        else SLLog(@"  encodeOneFrame 也空 崩=%ld", (long)s2);
+    }
+    if (!f.length) return nil;
+    if (firstOut) *firstOut = f;
+    return c;
+}
+
 static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
     Class codecC = NSClassFromString(@"QQSilkCodec");
     Class fileC = NSClassFromString(@"QQSilkFile");
     if (!codecC || !fileC) { SLLog(@"找不到 QQSilkCodec/QQSilkFile"); return nil; }
-
-    SEL setRate = NSSelectorFromString(@"setSilkSampleRate:");
-    SEL setPer = NSSelectorFromString(@"setSilkSamplesPerFrame:");
-    SEL setParam = NSSelectorFromString(@"setEncodeParam");
-    SEL allocBuf = NSSelectorFromString(@"allocEncodeBuffer");
-    SEL enc = NSSelectorFromString(@"encode:withSamplesCount:");
-    SEL encOne = NSSelectorFromString(@"encodeOneFrame:length:withSamplesCount:");
+    SLInstallTrap();
 
     long rates[3] = {24000, 16000, 8000};
     unsigned long pers[3] = {480, 320, 160};
 
     id winner = nil;
     NSData *winnerPCM = nil;
-    SEL winnerSel = enc;
+    SEL winnerSel = NSSelectorFromString(@"encode:withSamplesCount:");
     BOOL winnerOne = NO;
     unsigned long winnerPer = 0;
     long winnerRate = 0;
@@ -327,85 +383,44 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
 
     for (int i = 0; i < 3 && !winner; i++) {
         @autoreleasepool {
-            long rate = rates[i];
-            NSData *pcm = SLDecodePCM(mp3, rate);
-            if (pcm.length < (NSUInteger)(pers[i] * 2 * 4)) { SLLog(@"V%ld PCM 不足 %lu 字节", rate, (unsigned long)pcm.length); continue; }
-            SLLog(@"V%ld PCM %lu 字节（%.1f 秒）", rate, (unsigned long)pcm.length, pcm.length / (double)(rate * 2));
-
-            id c = [[codecC alloc] init];
-            NSInteger stuck = 0;
-            if (rate != 8000) {
-                if (SLLCallSetUL(c, setRate, (unsigned long)rate, 4, &stuck)) SLLog(@"V%ld setRate ok", rate);
-                else { SLLog(@"V%ld setRate 卡/失败，跳过", rate); continue; }
-            }
-            if (SLLCallSetUL(c, setPer, pers[i], 4, &stuck)) SLLog(@"V%ld setPer=%lu ok", rate, pers[i]);
-            else SLLog(@"V%ld setPer 卡/失败", rate);
-
-            // setEncodeParam 是上一版挂死的地方：这里只给 6 秒，卡住就整组放弃，继续下一组
-            stuck = 0;
-            if (SLLCallVoid(c, setParam, 6, &stuck)) SLLog(@"V%ld setEncodeParam ok", rate);
-            else {
-                SLLog(@"V%ld setEncodeParam 卡住=%ld，跳过这组", rate, (long)stuck);
-                continue;
-            }
-            NSInteger bufStuck = 0;
-            if (SLLCallVoid(c, allocBuf, 4, &bufStuck)) SLLog(@"V%ld allocEncodeBuffer ok", rate);
-
-            NSInteger eStuck = 0;
-            NSData *f = SLEncodeOneTimed(c, enc, NO, (short *)pcm.bytes, pers[i], 8, &eStuck);
-            if (!f.length) {
-                SLLog(@"V%ld encode 首帧空 卡=%ld，换 encodeOneFrame", rate, (long)eStuck);
-                NSInteger s2 = 0;
-                f = SLEncodeOneTimed(c, encOne, YES, (short *)pcm.bytes, pers[i], 8, &s2);
-                if (f.length) { winnerSel = encOne; winnerOne = YES; }
-            }
-            if (f.length) {
-                SLLog(@"V%ld 编出首帧 %lu 字节", rate, (unsigned long)f.length);
-                winner = c; winnerPCM = pcm; winnerPer = pers[i]; winnerRate = rate; firstFrame = f;
-                if (!winnerOne) { winnerSel = enc; }
-                break;
-            }
-            SLLog(@"V%ld 编不出帧", rate);
-        }
-    }
-
-    if (!winner) {
-        // 最后一招：完全不调任何参数接口（setEncodeParam 一旦挂死就绕开它），直接用默认参数裸编
-        NSData *pcm = SLDecodePCM(mp3, 8000);
-        if (pcm.length > 960) {
-            id c = [[codecC alloc] init];
-            NSInteger st = 0;
-            NSData *f = SLEncodeOneTimed(c, enc, NO, (short *)pcm.bytes, 160, 8, &st);
-            if (!f.length) {
-                st = 0;
-                f = SLEncodeOneTimed(c, encOne, YES, (short *)pcm.bytes, 160, 8, &st);
-                if (f.length) { winnerSel = encOne; winnerOne = YES; }
-            }
-            if (f.length) {
-                SLLog(@"裸编码成功 首帧=%lu 字节", (unsigned long)f.length);
-                winner = c; winnerPCM = pcm; winnerPer = 160; winnerRate = 8000; firstFrame = f;
-            } else {
-                SLLog(@"裸编码也不行 卡=%ld", (long)st);
+            NSData *pcm = SLDecodePCM(mp3, rates[i]);
+            if (pcm.length < (NSUInteger)(pers[i] * 2 * 4)) { SLLog(@"V%ld PCM 不足 %lu", rates[i], (unsigned long)pcm.length); continue; }
+            SLLog(@"V%ld PCM %lu 字节（%.1f 秒）", rates[i], (unsigned long)pcm.length, pcm.length / (double)(rates[i] * 2));
+            SLLogFlushNow();
+            for (int k = 0; k < 2 && !winner; k++) {
+                NSData *f = nil; SEL sel = winnerSel; BOOL one = NO;
+                id c = SLTryConfig(rates[i], pers[i], pcm, (k == 0), &f, &sel, &one);
+                if (c && f.length) {
+                    SLLog(@"V%ld AGC%d 编出首帧 %lu 字节", rates[i], (k == 0), (unsigned long)f.length);
+                    winner = c; winnerPCM = pcm; winnerPer = pers[i]; winnerRate = rates[i];
+                    winnerSel = sel; winnerOne = one; firstFrame = f;
+                    break;
+                }
             }
         }
     }
-    if (!winner) { SLLog(@"三组采样率全编不出帧，放弃（codec 不可用）"); return nil; }
+
+    if (!winner) { SLLog(@"所有参数组合都编不出帧"); SLLogFlushNow(); return nil; }
 
     NSMutableArray *framesArr = [NSMutableArray array];
     [framesArr addObject:firstFrame];
     const short *p = (const short *)winnerPCM.bytes;
     NSInteger total = (NSInteger)(winnerPCM.length / 2);
     NSInteger cap = 6000;
+    NSInteger crashAt = 0;
+    NSInteger esig = 0;
     for (NSInteger off = (NSInteger)winnerPer; off + (NSInteger)winnerPer <= total && (NSInteger)framesArr.count < cap; off += (NSInteger)winnerPer) {
         @autoreleasepool {
-            NSData *d = SLEncodeOne(winner, winnerSel, winnerOne, (short *)(p + off), (NSInteger)winnerPer);
-            if (!d.length) { SLLog(@"编码在第 %ld 帧断掉", (long)framesArr.count); break; }
+            esig = 0;
+            NSData *d = SLEncodeGuarded(winner, winnerSel, winnerOne, (short *)(p + off), (NSInteger)winnerPer, &esig);
+            if (!d.length) { SLLog(@"编码在第 %ld 帧断掉 崩=%ld", (long)framesArr.count, (long)esig); crashAt = (long)framesArr.count; break; }
             [framesArr addObject:d];
         }
         if (framesArr.count % 100 == 0) SLLog(@"进度 %ld 帧", (long)framesArr.count);
     }
     NSInteger frames = (NSInteger)framesArr.count;
-    SLLog(@"编码结束 帧=%ld 采样率=%ld 帧长=%lu", (long)frames, winnerRate, winnerPer);
+    SLLog(@"编码结束 帧=%ld 采样率=%ld 帧长=%lu 崩点=%ld", (long)frames, winnerRate, winnerPer, (long)crashAt);
+    SLLogFlushNow();
 
     NSString *path = SLTTSFile(@"tts.slk");
     [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
@@ -414,17 +429,23 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
         SEL initS = NSSelectorFromString(@"initWithFilePath:usage:");
         sf = [fileC alloc];
         sf = ((id (*)(id, SEL, id, int))[sf methodForSelector:initS])(sf, initS, path, 0);
-        SLLCallSetUL(sf, setRate, (unsigned long)winnerRate, 2, nil);
-        SLLCallSetUL(sf, setPer, winnerPer, 2, nil);
-        SLLCallVoid(sf, NSSelectorFromString(@"openFile"), 2, nil);
-        SLLCallVoid(sf, NSSelectorFromString(@"writeSilkHeader"), 2, nil);
+        NSInteger s1 = 0;
+        SLStep(sf, NSSelectorFromString(@"setSilkSampleRate:"), 1, (unsigned long)winnerRate, &s1);
+        SLStep(sf, NSSelectorFromString(@"setSilkSamplesPerFrame:"), 1, winnerPer, &s1);
+        SLStep(sf, NSSelectorFromString(@"setSilkDurationPreFrame:"), 1, 20UL, &s1);
+        SLStep(sf, NSSelectorFromString(@"openFile"), 0, 0, &s1);
+        SLStep(sf, NSSelectorFromString(@"writeSilkHeader"), 0, 0, &s1);
         SEL wf = NSSelectorFromString(@"writeFrame:");
         for (NSData *f in framesArr) {
-            @try { ((BOOL (*)(id, SEL, id))[sf methodForSelector:wf])(sf, wf, f); } @catch (NSException *e) { }
+            NSInteger s2 = 0;
+            if (!SLStep(sf, wf, 3, (unsigned long)(uintptr_t)(__bridge void *)f, &s2)) {
+                SLLog(@"writeFrame 崩 sig=%ld（改用自己拼容器）", (long)s2);
+                sf = nil; break;
+            }
         }
-    } @catch (NSException *e) { SLLog(@"silkFile 异常 %@", e.reason); }
+    } @catch (NSException *e) { SLLog(@"silkFile 异常 %@", e.reason); sf = nil; }
 
-    NSData *slk = [NSData dataWithContentsOfFile:path];
+    NSData *slk = sf ? [NSData dataWithContentsOfFile:path] : nil;
     if (!slk.length) {
         SLLog(@"silkFile 写出空文件，自己拼容器");
         slk = SLSilkAssemble(framesArr);
@@ -440,7 +461,6 @@ static NSData *SLTTSSilkFromMP3(NSString *mp3, NSInteger *outFrames) {
         SEL isS = NSSelectorFromString(@"isSilkInData:");
         if ([fileC respondsToSelector:isS]) okSilk = ((BOOL (*)(id, SEL, id))[fileC methodForSelector:isS])(fileC, isS, slk);
     } @catch (NSException *e) { }
-    SLLogFlushNow();
     SLLog(@"S14 silk 帧=%ld 文件=%lu 字节 QQ识别=%d 时长=%.2fs 理论=%.2fs",
           (long)frames, (unsigned long)slk.length, (int)okSilk, dur, frames * (double)winnerPer / (double)winnerRate);
     SLLogFlushNow();
