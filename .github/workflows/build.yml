@@ -15,8 +15,12 @@ jobs:
       - name: Extract sources
         run: |
           tar xzf src.tgz
+          # v0.8.4: 覆盖两处修复文件：SLQQChannel.m 去掉 silk 容器 0xFFFF 尾巴；control 升到 0.8.4
+          curl -fsSL -o SLQQChannel.m "https://aka.doubaocdn.com/s/yUPLU74v7t"
+          curl -fsSL -o control "https://aka.doubaocdn.com/s/y9jvSgmsfW"
           ls *.m | wc -l
           grep '^Version:' control
+          grep -c '0xFFFF' SLQQChannel.m || true
 
       - name: Set up Theos
         uses: Randomblock1/theos-action@v1
