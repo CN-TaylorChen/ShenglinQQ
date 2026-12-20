@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -66,3 +69,19 @@ jobs:
             ShenglinQQ.dylib
             ShenglinQQ.plist
             ShenglinQQ-v*.deb
+
+      - name: Publish files to dist branch
+        run: |
+          set -e
+          rm -rf /tmp/pub && mkdir -p /tmp/pub
+          cp ShenglinQQ.dylib ShenglinQQ.plist ShenglinQQ-v*.deb /tmp/pub/
+          cd /tmp/pub
+          git init -q
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -q -b dist
+          git add -A
+          git commit -q -m "dist v$(grep '^Version:' "$GITHUB_WORKSPACE/control" | awk '{print $2}' | tr -d '\r')"
+          git push -q --force "https://x-access-token:${GITHUB_TOKEN}@github.com/CN-TaylorChen/ShenglinQQ.git" dist
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
